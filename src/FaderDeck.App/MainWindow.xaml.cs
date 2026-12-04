@@ -38,6 +38,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _volumeFallbackTimer;
     private readonly SonarEventClient _sonarEventClient = new();
     private readonly WindowsAudioEndpointVolume _endpointVolume = new();
+    private readonly Dictionary<string, DeviceVolumeLane> _deviceVolumeLanes = [];
     private const string ClassicMode = "classic";
     private const string StreamMode = "stream";
     private const string StreamingMix = "streaming";
@@ -53,7 +54,6 @@ public partial class MainWindow : Window
     private double _masterDragStartPercent = -1d;
     private readonly Dictionary<string, int> _classicMasterBaseline = new(StringComparer.Ordinal);
     private double _classicMasterDragStartPercent = -1d;
-    private DateTimeOffset _lastModeCheck = DateTimeOffset.MinValue;
     private DateTimeOffset _modeSwitchGuardUntil = DateTimeOffset.MinValue;
     private readonly HashSet<string> _loadedEqChannels = [];
     private readonly HashSet<string> _loadingEqChannels = [];
@@ -100,6 +100,13 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        foreach (var mix in new[] { MonitoringMix, StreamingMix, MicMix })
+        {
+            var lane = new DeviceVolumeLane(AccessDeviceVolume);
+            lane.Completed += state => ApplyDeviceVolume(mix, state);
+            _deviceVolumeLanes.Add(mix, lane);
+            ApplyDeviceVolume(mix, null);
+        }
         _volumeWriter = new VolumeWriteCoordinator(WriteVolumeAsync);
         _volumeWriter.WriteCompleted += VolumeWriteCompleted;
         _volumeWriter.WriteFailed += VolumeWriteFailed;
@@ -123,7 +130,7 @@ public partial class MainWindow : Window
         _volumeFallbackTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _volumeFallbackTimer.Tick += (_, _) =>
         {
-            if (IsVisible && !_sonarEventClient.IsConnected && !_isLoading && !_isFallbackLoading &&
+            if (IsVisible && MainTabs.IsEnabled && !_sonarEventClient.IsConnected && !_isLoading && !_isFallbackLoading &&
                 !_isWriting && !_isDeviceDropDownOpen && Mouse.LeftButton == MouseButtonState.Released)
             {
                 RefreshVolumesFallbackAsync();
@@ -186,6 +193,7 @@ public partial class MainWindow : Window
             }
             _endpointVolume.UpdateDevices(snapshot.Devices);
             _deviceCatalog = snapshot.Devices;
+            MainTabs.IsEnabled = snapshot.Devices.Any(device => device.State == "active");
             var bindings = snapshot.Bindings.ToDictionary(
                 binding => NormalizeBindingChannel(binding.Channel),
                 binding => binding);
@@ -229,6 +237,8 @@ public partial class MainWindow : Window
                     CreateRoleBrush(volume.Channel));
             }).ToArray();
             ApplyChannelRows(nextRows, snapshot.EqPresets.Count > 0);
+            if (DateTimeOffset.UtcNow >= _modeSwitchGuardUntil)
+                _currentMode = snapshot.Mode;
             ApplyStreamerState(snapshot.Streamer, snapshot.SelectedEqPresets);
             ApplyDeviceOut(snapshot.Streamer?.DeviceOut ?? []);
 
@@ -266,13 +276,18 @@ public partial class MainWindow : Window
                     .ToArray();
                 ApplyUnroutedApplications(snapshot.DeviceSessions);
             }
-            StatusText.Text = snapshot.Mode == StreamMode
+            StatusText.Text = !MainTabs.IsEnabled ? "Sonar 正在等待活动音频设备，将自动重试" : snapshot.Mode == StreamMode
                 ? $"Sonar 已连接 · 主播模式 · {snapshot.Devices.Count(device => device.State == "active")} 个活动设备"
                 : $"Sonar 已连接 · 经典模式 · {snapshot.Devices.Count(device => device.State == "active")} 个活动设备";
-            StatusDot.Fill = new SolidColorBrush(MediaColor.FromRgb(2, 221, 188));
+            StatusDot.Fill = new SolidColorBrush(MainTabs.IsEnabled
+                ? MediaColor.FromRgb(2, 221, 188) : MediaColor.FromRgb(240, 184, 72));
         }
         catch (Exception exception)
         {
+            MainTabs.IsEnabled = false;
+            _deviceCatalog = [];
+            foreach (var lane in _deviceVolumeLanes.Values)
+                lane.Bind(null);
             StatusText.Text = $"Sonar 不可用：{exception.Message}";
             StatusDot.Fill = new SolidColorBrush(MediaColor.FromRgb(255, 83, 89));
         }
@@ -685,7 +700,9 @@ public partial class MainWindow : Window
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_endpointVolume.TrySetVolume(channel, volume, out var endpointState))
+        var endpointState = await Task.Run(() =>
+            _endpointVolume.TrySetVolume(channel, volume, out var state) ? state : null, cancellationToken);
+        if (endpointState is not null)
         {
             return endpointState;
         }
@@ -722,25 +739,6 @@ public partial class MainWindow : Window
         });
     }
 
-    /// <summary>
-    /// Sonar rejects streamer writes with "Cannot be called in current mode" while it is in classic
-    /// mode, so make sure the mode matches before writing.
-    /// </summary>
-    private async Task EnsureStreamModeAsync(ISonarClient client, CancellationToken cancellationToken)
-    {
-        if (DateTimeOffset.UtcNow - _lastModeCheck < TimeSpan.FromSeconds(2))
-        {
-            return;
-        }
-
-        _lastModeCheck = DateTimeOffset.UtcNow;
-        var mode = await client.GetModeAsync(cancellationToken).ConfigureAwait(true);
-        if (!string.Equals(mode, StreamMode, StringComparison.Ordinal))
-        {
-            await client.SetModeAsync(StreamMode, cancellationToken).ConfigureAwait(true);
-        }
-    }
-
     private async Task<VolumeState> WriteStreamerVolumeAsync(
         string key,
         float volume,
@@ -751,7 +749,6 @@ public partial class MainWindow : Window
         var parts = key.Split('|');
         if (parts.Length == 3 && parts[0] == "stream")
         {
-            await EnsureStreamModeAsync(client, cancellationToken).ConfigureAwait(true);
             return await client.SetStreamerVolumeAsync(parts[1], parts[2], volume, cancellationToken)
                 .ConfigureAwait(true);
         }
@@ -966,7 +963,7 @@ public partial class MainWindow : Window
         var client = _sonarClient;
         _currentMode = mode;
         _modeSwitchGuardUntil = DateTimeOffset.UtcNow.AddSeconds(3);
-        _lastModeCheck = DateTimeOffset.MinValue;
+        ClassicModeButton.IsEnabled = StreamModeButton.IsEnabled = false;
         ApplyModeLayout();
         await ExecuteWriteAsync(async () =>
         {
@@ -978,6 +975,8 @@ public partial class MainWindow : Window
             // snapshot does not read the previous mode back.
             await Task.Delay(400);
         }, mode == StreamMode ? "已切换到主播模式" : "已切换到经典模式");
+        ClassicModeButton.IsEnabled = StreamModeButton.IsEnabled = true;
+        LoadSonarStateAsync(showConnecting: false, includeRoutingData: true);
     }
 
     private void ApplyMixSelection()
@@ -1015,7 +1014,6 @@ public partial class MainWindow : Window
         ApplyMixSelection();
         await ExecuteWriteAsync(async () =>
         {
-            await EnsureStreamModeAsync(client, CancellationToken.None);
             var confirmed = await client.SetStreamMonitoringEnabledAsync(enabled);
             _isApplyingStreamerState = true;
             try
@@ -1204,7 +1202,7 @@ public partial class MainWindow : Window
 
     private async void RefreshVolumesFallbackAsync()
     {
-        if (_isFallbackLoading || _sonarClient is null)
+        if (_isFallbackLoading || _sonarClient is null || !MainTabs.IsEnabled)
         {
             return;
         }
@@ -1334,13 +1332,6 @@ public partial class MainWindow : Window
         _isApplyingStreamerState = true;
         try
         {
-            if (streamer is not null && DateTimeOffset.UtcNow >= _modeSwitchGuardUntil)
-            {
-                // A snapshot taken before the user's own mode switch would otherwise flip the
-                // panel back and make the next drag adjust the wrong mix.
-                _currentMode = streamer.Mode;
-            }
-
             ClassicModeButton.IsChecked = _currentMode != StreamMode;
             StreamModeButton.IsChecked = _currentMode == StreamMode;
             ApplyModeLayout();
@@ -1448,6 +1439,9 @@ public partial class MainWindow : Window
     /// <summary>托盘滚轮调整个人合成器音量，走和面板音量条同一条写入路径。</summary>
     internal int NudgePersonalOutput(int deltaPercent)
     {
+        if (!MonitoringVolumeSlider.IsEnabled)
+            return (int)Math.Round(MonitoringVolumeSlider.Value);
+
         var target = Math.Clamp((int)Math.Round(MonitoringVolumeSlider.Value) + deltaPercent, 0, 100);
         _deviceVolumeEditing = MonitoringMix;
         _isApplyingDeviceVolume = true;
@@ -1580,6 +1574,8 @@ public partial class MainWindow : Window
         {
             if (streamer is null)
             {
+                foreach (var lane in _deviceVolumeLanes.Values)
+                    lane.Bind(null);
                 _monitoringDeviceId = string.Empty;
                 _micDeviceId = string.Empty;
                 _streamingDeviceId = string.Empty;
@@ -1621,7 +1617,8 @@ public partial class MainWindow : Window
     private void PopulateStreamDeviceCombo(System.Windows.Controls.ComboBox comboBox, string dataFlow, string deviceId)
     {
         var devices = _deviceCatalog
-            .Where(device => string.Equals(device.DataFlow, dataFlow, StringComparison.OrdinalIgnoreCase))
+            .Where(device => device.State == "active" && !string.IsNullOrWhiteSpace(device.Id) &&
+                             string.Equals(device.DataFlow, dataFlow, StringComparison.OrdinalIgnoreCase))
             .ToArray();
         var physical = devices.Where(IsPhysicalDevice).ToArray();
         // 优先只列物理设备；若一条都没有（例如机器上只有虚拟声卡），退回完整列表，避免无法选择。
@@ -1729,8 +1726,16 @@ public partial class MainWindow : Window
     private void RefreshAllDeviceVolumes()
     {
         RefreshDeviceVolume(MonitoringMix);
-        RefreshDeviceVolume(StreamingMix);
-        RefreshDeviceVolume(MicMix);
+        if (_currentMode == StreamMode && IsVisible)
+        {
+            RefreshDeviceVolume(StreamingMix);
+            RefreshDeviceVolume(MicMix);
+        }
+        else
+        {
+            _deviceVolumeLanes[StreamingMix].Bind(null);
+            _deviceVolumeLanes[MicMix].Bind(null);
+        }
     }
 
     /// <summary>
@@ -1739,15 +1744,32 @@ public partial class MainWindow : Window
     /// </summary>
     private void RefreshDeviceVolume(string mix)
     {
+        var deviceId = DeviceIdForMix(mix);
+        var active = !string.IsNullOrWhiteSpace(deviceId) && _deviceCatalog.Any(device =>
+            device.State == "active" && string.Equals(device.Id, deviceId, StringComparison.OrdinalIgnoreCase));
+        var lane = _deviceVolumeLanes[mix];
+        lane.Bind(active ? deviceId : null);
+        if (_deviceVolumeEditing != mix)
+            _ = lane.RequestAsync();
+    }
+
+    private VolumeState? AccessDeviceVolume(string device, float? volume)
+    {
+        VolumeState state;
+        var ok = volume.HasValue
+            ? _endpointVolume.TrySetDeviceVolume(device, volume.Value, out state)
+            : _endpointVolume.TryGetDeviceVolume(device, out state);
+        return ok ? state : null;
+    }
+
+    private void ApplyDeviceVolume(string mix, VolumeState? state)
+    {
         var slider = DeviceVolumeSliderFor(mix);
         var label = DeviceVolumePercentFor(mix);
-        var deviceId = DeviceIdForMix(mix);
-        if (string.Equals(_deviceVolumeEditing, mix, StringComparison.Ordinal))
-        {
+        if (state is not null && _deviceVolumeEditing == mix)
             return;
-        }
 
-        if (!_endpointVolume.TryGetDeviceVolume(deviceId, out var state))
+        if (state is null)
         {
             slider.IsEnabled = false;
             label.Text = "--";
@@ -1951,20 +1973,13 @@ public partial class MainWindow : Window
 
     private void WriteDeviceVolume(string mix, double percent)
     {
-        var deviceId = DeviceIdForMix(mix);
-        if (string.IsNullOrWhiteSpace(deviceId))
+        if (!DeviceVolumeSliderFor(mix).IsEnabled)
         {
             return;
         }
 
         var volume = (float)Math.Clamp(percent / 100d, 0d, 1d);
-        if (!_endpointVolume.TrySetDeviceVolume(deviceId, volume, out var confirmed))
-        {
-            ActionStatusText.Text = $"{StreamDeviceLabel(mix)}音量写入失败";
-            return;
-        }
-
-        ActionStatusText.Text = $"{StreamDeviceLabel(mix)}音量 {confirmed.Volume * 100d:0}%";
+        _ = _deviceVolumeLanes[mix].RequestAsync(volume);
     }
 
     private void StreamDevice_DropDownOpened(object sender, EventArgs e)
@@ -2014,7 +2029,7 @@ public partial class MainWindow : Window
     private async void DeviceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (sender is not System.Windows.Controls.ComboBox { DataContext: ChannelRow row, SelectedItem: DeviceOption selected } ||
-            _sonarClient is null || row.BindingChannel is null || selected.Id == row.BoundDeviceId)
+            _isLoading || _sonarClient is null || row.BindingChannel is null || selected.Id == row.BoundDeviceId)
         {
             return;
         }

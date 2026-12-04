@@ -10,12 +10,14 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("TCP discovery finds a Sonar-shaped listener", TcpDiscoveryFindsListener),
     ("Sonar client rejects non-loopback endpoints", ClientRejectsRemoteEndpoint),
     ("Sonar client validates write commands", ClientValidatesWriteCommands),
+    ("Empty device catalog skips mixer and routing queries", EmptyCatalogDuringHotPlug),
     ("Sonar event client builds a loopback socket address", EventClientBuildsSocketAddress),
     ("Sonar event client parses partial volume events", EventClientParsesPartialVolumeEvent),
     ("Sonar event client ignores unrelated events", EventClientIgnoresUnrelatedEvent),
     ("Virtual endpoint mapping selects the correct data flow", VirtualEndpointMappingSelectsDataFlow),
     ("Slider track clicks map to absolute volume", SliderTrackClicksMapToVolume),
     ("Volume writes collapse intermediate values", VolumeWritesCollapseIntermediateValues),
+    ("Blocked endpoint I/O drops stale results and coalesces writes", EndpointHotPlugDuringRead),
     ("Routing composer separates unrouted applications", RoutingComposerSeparatesUnrouted)
 };
 
@@ -72,6 +74,30 @@ static async Task ClientValidatesWriteCommands()
     await AssertThrowsAsync<ArgumentException>(() => client.SetChannelMutedAsync("unknown", true));
     await AssertThrowsAsync<ArgumentException>(() => client.SetChannelBindingAsync("master", "device"));
     AssertThrows<ArgumentException>(() => client.RouteApplicationAsync("invalid", "device", 1));
+}
+
+static async Task EmptyCatalogDuringHotPlug()
+{
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var address = (IPEndPoint)listener.LocalEndpoint;
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+    using var client = new SonarClient(new Uri($"http://127.0.0.1:{address.Port}"));
+    var snapshotTask = client.GetSnapshotAsync(timeout.Token);
+    foreach (var (path, json) in new[] { ("/audioDevices", "[]"), ("/mode", "\"stream\"") })
+    {
+        using var connection = await listener.AcceptTcpClientAsync(timeout.Token);
+        using var stream = connection.GetStream();
+        using var reader = new StreamReader(stream);
+        Assert(await reader.ReadLineAsync(timeout.Token) == $"GET {path} HTTP/1.1",
+            "Unexpected request while Sonar had no endpoints.");
+        while (await reader.ReadLineAsync(timeout.Token) is { Length: > 0 }) { }
+        var response = $"HTTP/1.1 200 OK\r\nContent-Length: {json.Length}\r\nConnection: close\r\n\r\n{json}";
+        await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(response), timeout.Token);
+    }
+    var snapshot = await snapshotTask;
+    Assert(snapshot.Mode == "stream" && snapshot.Devices.Count == 0 && snapshot.Streamer is null,
+        "Expected a waiting snapshot while Sonar rebuilds its endpoints.");
 }
 
 static Task EventClientBuildsSocketAddress()
@@ -208,6 +234,43 @@ static async Task AssertThrowsAsync<T>(Func<Task> action) where T : Exception
     }
 
     throw new InvalidOperationException($"Expected exception {typeof(T).Name} was not thrown.");
+}
+
+static async Task EndpointHotPlugDuringRead()
+{
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var release = new ManualResetEventSlim();
+    var calls = new List<(string Device, float? Volume)>();
+    var results = new List<VolumeState>();
+    var lane = new DeviceVolumeLane((device, volume) =>
+    {
+        calls.Add((device, volume));
+        if (device == "old")
+        {
+            started.SetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(3)))
+                throw new TimeoutException();
+        }
+        return new VolumeState(volume ?? 0.1f, false);
+    });
+    lane.Completed += state => { if (state is not null) results.Add(state); };
+
+    lane.Bind("old");
+    var draining = lane.RequestAsync();
+    await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    Assert(!draining.IsCompleted, "The caller blocked on the audio service.");
+    await lane.RequestAsync(0.3f);
+    lane.Bind(null);
+    await lane.RequestAsync(0.4f);
+    lane.Bind("new");
+    await lane.RequestAsync(0.6f);
+    await lane.RequestAsync(0.8f);
+    await lane.RequestAsync();
+    release.Set();
+    await draining.WaitAsync(TimeSpan.FromSeconds(3));
+    Assert(calls.SequenceEqual(new (string, float?)[] { ("old", null), ("new", 0.8f) }),
+        "An obsolete request reached the endpoint.");
+    Assert(results.SequenceEqual([new VolumeState(0.8f, false)]), "An obsolete result reached the UI.");
 }
 
 static Task RoutingComposerSeparatesUnrouted()

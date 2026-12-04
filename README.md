@@ -2,7 +2,7 @@
 
 基于项目[steelseries-assist](https://github.com/AminoBatlog/steelseries-assist)二改，增加 streamer mode 设置功能。
 
-此项目全部由 DeepSeek-V4.1-Flash 完成，本人只提供想法和提示词。
+项目作者提供想法和提示词。至 1.0.4，开发由 DeepSeek V4.1 Flash 协助完成；自 1.0.5 起，改由 GPT-Astra 参与开发和维护。
 
 Windows 托盘混音面板，为 SteelSeries GG / Sonar 提供更快的通道音量、设备绑定、EQ 与应用路由操作。
 
@@ -61,12 +61,12 @@ Windows 托盘混音面板，为 SteelSeries GG / Sonar 提供更快的通道音
 
 ## 下载
 
-从 [Releases](../../releases) 下载，两种形态功能完全一致：
+从 [v1.0.5 Release](https://github.com/980231410/GG-FaderDeck/releases/tag/v1.0.5) 下载 Windows x64 版本。
 
-| 文件 | 体积 | 常驻内存（实测） | 说明 |
-| --- | --- | --- | --- |
-| `FaderDeck-1.0.4-win-x64.exe` | 约 0.86 MB | 约 131 MB 工作集 / 64 MB 私有 | 单文件，需本机已装 .NET 8 Desktop Runtime（推荐） |
-| `FaderDeck-1.0.4-win-x64-standalone.exe` | 约 63 MB | 约 245 MB 工作集 / 130 MB 私有 | 单文件自包含，不需要运行时 |
+| 文件 | 适用环境 |
+| --- | --- |
+| `FaderDeck-1.0.5-win-x64.exe`（thin 版） | 已安装 .NET 8 Desktop Runtime x64 |
+| `FaderDeck-1.0.5-win-x64-standalone.exe`（自包含版） | 内置运行时，下载后即可运行 |
 
 自包含版内存更高，是因为整套 .NET + WPF 程序集被打进同一个 bundle，运行时必须常驻内存；thin 版由已安装的运行时按需加载。两者功能一致。
 
@@ -74,7 +74,7 @@ standalone 版首次运行会把 WPF 原生库解压到 `%TEMP%\.net\<应用名>
 
 ```text
 set DOTNET_BUNDLE_EXTRACT_BASE_DIR=D:\some-writable-dir
-FaderDeck-1.0.4-win-x64-standalone.exe
+FaderDeck-1.0.5-win-x64-standalone.exe
 ```
 
 ## 从源码构建
@@ -127,8 +127,7 @@ dotnet run --project src/FaderDeck.Probe -- --verify-current-writes
   把 GG 窗口关到托盘再打开（或重启 GG）即可让它重新读取。
 - **EQ 显示同理**：切换生效但 GG 的 EQ 下拉可能仍显示旧预设，重新打开 GG 页面后一致。
 - **Sonar 端口每次启动都会变化**：程序通过 TCP 监听表 + `/mode` 探测自动发现，不需要手动配置。
-- **部分操作只在对应模式下有效**：Sonar 在经典模式下会拒绝主播混音的写入（返回
-  `Cannot be called in current mode`），FaderDeck 会自动纠正模式后重试。
+- 调整主播混音前，请在面板右上角选择「主播」。自 1.0.5 起，音量和监听操作只作用于当前模式，模式切换由用户控制。
 - 托盘图标依赖 `Shell_NotifyIcon`。若资源管理器以管理员身份运行，普通权限进程会被 UIPI 拒绝注册，
   表现为「进程在跑但托盘没有图标」；此时以相同权限运行 FaderDeck 即可。
 

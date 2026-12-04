@@ -55,9 +55,15 @@ public sealed class SonarClient : ISonarClient, IDisposable
         bool includeEqPresets,
         CancellationToken cancellationToken = default)
     {
+        var devices = (await GetAsync<List<AudioDeviceDto>>("/audioDevices", cancellationToken)
+            .ConfigureAwait(false)).Select(MapDevice).ToArray();
         var modeTask = GetAsync<string>("/mode", cancellationToken);
+        if (!devices.Any(device => device.State == "active"))
+        {
+            return new SonarSnapshot(await modeTask.ConfigureAwait(false), [], devices, [], [], [], [],
+                DateTimeOffset.UtcNow);
+        }
         var volumesTask = GetAsync<VolumeSettingsDocument>("/volumeSettings/classic", cancellationToken);
-        var devicesTask = GetAsync<List<AudioDeviceDto>>("/audioDevices", cancellationToken);
         var bindingsTask = GetAsync<List<ChannelBindingDto>>("/classicRedirections", cancellationToken);
         var selectedPresetsTask = GetAsync<List<SelectedEqPresetDto>>("/configs/selected", cancellationToken);
         var routingTask = includeRoutingData
@@ -68,11 +74,11 @@ public sealed class SonarClient : ISonarClient, IDisposable
             : Task.FromResult<IReadOnlyList<EqPreset>>(Array.Empty<EqPreset>());
 
         var streamerTask = GetStreamerSnapshotSafeAsync(cancellationToken);
-        await Task.WhenAll(modeTask, volumesTask, devicesTask, bindingsTask, routingTask, presetsTask, selectedPresetsTask, streamerTask).ConfigureAwait(false);
+        await Task.WhenAll(modeTask, volumesTask, bindingsTask, routingTask, presetsTask, selectedPresetsTask, streamerTask).ConfigureAwait(false);
         return new SonarSnapshot(
             await modeTask.ConfigureAwait(false),
             MapVolumes(await volumesTask.ConfigureAwait(false)),
-            (await devicesTask.ConfigureAwait(false)).Select(MapDevice).ToArray(),
+            devices,
             (await bindingsTask.ConfigureAwait(false)).Select(MapBinding).ToArray(),
             (await routingTask.ConfigureAwait(false)).Select(MapDeviceSessions).ToArray(),
             await presetsTask.ConfigureAwait(false),
