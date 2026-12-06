@@ -12,7 +12,6 @@ public partial class App : System.Windows.Application
     private MainWindow? _mainWindow;
     private Mutex? _singleInstanceMutex;
     private TrayWheelWatcher? _wheelWatcher;
-    private DispatcherTimer? _hoverTimer;
     private DateTime _hoverUntil = DateTime.MinValue;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -79,19 +78,6 @@ public partial class App : System.Windows.Application
             () => DateTime.UtcNow < _hoverUntil,
             delta => Dispatcher.BeginInvoke(() => OnTrayWheel(delta)));
 
-        _hoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
-        _hoverTimer.Tick += (_, _) =>
-        {
-            if (DateTime.UtcNow >= _hoverUntil)
-            {
-                ResetHoverState();
-            }
-        };
-        _hoverTimer.Start();
-
-        // Start discovery while the program is quietly resident in the tray, so opening the
-        // panel later usually reuses an already warm Sonar connection and EQ cache.
-        _mainWindow.LoadSonarStateAsync(showConnecting: false);
 
         if (isSmokeTest)
         {
@@ -115,7 +101,6 @@ public partial class App : System.Windows.Application
         }
 
         _wheelWatcher?.Dispose();
-        _hoverTimer?.Stop();
 
         _applicationIcon?.Dispose();
 
@@ -132,13 +117,14 @@ public partial class App : System.Windows.Application
         }
 
         _hoverUntil = DateTime.UtcNow.AddMilliseconds(1200);
+        _mainWindow.RequestTrayState();
         var (name, percent) = _mainWindow.GetPersonalOutputState();
         UpdateTrayText(name, percent);
     }
 
     private void OnTrayWheel(int wheelDelta)
     {
-        if (_mainWindow is null || DateTime.UtcNow >= _hoverUntil)
+        if (_mainWindow is null || !_mainWindow.HasPersonalOutput || DateTime.UtcNow >= _hoverUntil)
         {
             return;
         }
@@ -160,7 +146,7 @@ public partial class App : System.Windows.Application
             return;
         }
 
-        var text = $"{name}：{percent}%";
+        var text = _mainWindow?.HasPersonalOutput == true ? $"{name}：{percent}%" : "GG FaderDeck · 等待 Sonar 音量";
         if (text.Length > 63)
         {
             text = text[..60] + "...";
@@ -174,11 +160,6 @@ public partial class App : System.Windows.Application
         {
             // 极端情况下（名字里有非法字符）保持上一次的提示文本。
         }
-    }
-
-    private void ResetHoverState()
-    {
-        _hoverUntil = DateTime.MinValue;
     }
 
     /// <summary>
@@ -249,11 +230,12 @@ public partial class App : System.Windows.Application
         _mainWindow.LoadSonarStateAsync();
     }
 
-    private void ExitApplication()
+    private async void ExitApplication()
     {
         if (_mainWindow is not null)
         {
-            _mainWindow.AllowClose = true;
+            if (_mainWindow.AllowClose) return;
+            await _mainWindow.StopAsync();
             _mainWindow.Close();
         }
 

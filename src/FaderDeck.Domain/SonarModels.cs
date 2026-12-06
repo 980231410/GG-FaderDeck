@@ -4,7 +4,10 @@ public sealed record VolumeState(float Volume, bool Muted);
 
 public sealed record ChannelVolume(string Channel, VolumeState State);
 
-public sealed record ChannelVolumeUpdate(string Channel, float? Volume, bool? Muted);
+public sealed record ChannelVolumeUpdate(string Channel, float? Volume, bool? Muted)
+{
+    public string? Mix { get; init; }
+}
 
 public sealed record AudioDevice(
     string FriendlyName,
@@ -55,7 +58,9 @@ public sealed record SonarSnapshot(
     IReadOnlyList<EqPreset> EqPresets,
     IReadOnlyList<SelectedEqPreset> SelectedEqPresets,
     DateTimeOffset CapturedAt,
-    StreamerSnapshot? Streamer = null);
+    StreamerSnapshot? Streamer = null,
+    bool WaitingForDevices = false,
+    bool WaitingForMixer = false);
 
 /// <summary>One volume cell of a Streamer-mode mix: the channel plus the mix it belongs to.</summary>
 public sealed record StreamerVolume(string Mix, string Channel, VolumeState State);

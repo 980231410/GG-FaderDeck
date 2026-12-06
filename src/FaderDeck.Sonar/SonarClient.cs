@@ -6,7 +6,7 @@ using FaderDeck.Domain;
 
 namespace FaderDeck.Sonar;
 
-public sealed class SonarClient : ISonarClient, IDisposable
+public sealed partial class SonarClient : ISonarClient, IDisposable
 {
     private static readonly HashSet<string> VolumeChannels =
         ["master", "game", "chatRender", "chatCapture", "media", "aux"];
@@ -15,7 +15,7 @@ public sealed class SonarClient : ISonarClient, IDisposable
         ["game", "chat", "media", "aux", "mic"];
 
     private static readonly string[] EqChannels = ["game", "chatRender", "chatCapture", "media", "aux"];
-    private static readonly TimeSpan EqPresetCacheLifetime = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan EqPresetCacheLifetime = TimeSpan.FromSeconds(5);
 
     // Streamer mode exposes the same Sonar channels twice, once per mix.  These identifiers are
     // the ones both /volumeSettings/streamer and /streamRedirections use.
@@ -28,99 +28,23 @@ public sealed class SonarClient : ISonarClient, IDisposable
     private static readonly string[] StreamModes = ["classic", "stream"];
 
     private readonly HttpClient _httpClient;
+    public Uri BaseAddress => _httpClient.BaseAddress!;
     private readonly JsonSerializerOptions _jsonOptions = new(JsonSerializerDefaults.Web);
-    private readonly Dictionary<string, (IReadOnlyList<EqPreset> Presets, DateTimeOffset UpdatedAt)> _eqPresetCache = [];
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (IReadOnlyList<EqPreset> Presets, DateTimeOffset UpdatedAt)> _eqPresetCache = new();
 
     public SonarClient(Uri baseAddress, TimeSpan? timeout = null)
+        : this(baseAddress, new HttpClientHandler { UseProxy = false }, timeout)
+    {
+    }
+
+    internal SonarClient(Uri baseAddress, HttpMessageHandler handler, TimeSpan? timeout)
     {
         EnsureLoopbackHttpAddress(baseAddress);
-        var handler = new HttpClientHandler { UseProxy = false };
         _httpClient = new HttpClient(handler)
         {
             BaseAddress = baseAddress,
             Timeout = timeout ?? TimeSpan.FromSeconds(3)
         };
-    }
-
-    public Task<SonarSnapshot> GetSnapshotAsync(CancellationToken cancellationToken = default) =>
-        GetSnapshotAsync(includeHeavyData: true, cancellationToken);
-
-    public async Task<SonarSnapshot> GetSnapshotAsync(
-        bool includeHeavyData,
-        CancellationToken cancellationToken = default)
-        => await GetSnapshotAsync(includeHeavyData, includeHeavyData, cancellationToken).ConfigureAwait(false);
-
-    public async Task<SonarSnapshot> GetSnapshotAsync(
-        bool includeRoutingData,
-        bool includeEqPresets,
-        CancellationToken cancellationToken = default)
-    {
-        var devices = (await GetAsync<List<AudioDeviceDto>>("/audioDevices", cancellationToken)
-            .ConfigureAwait(false)).Select(MapDevice).ToArray();
-        var modeTask = GetAsync<string>("/mode", cancellationToken);
-        if (!devices.Any(device => device.State == "active"))
-        {
-            return new SonarSnapshot(await modeTask.ConfigureAwait(false), [], devices, [], [], [], [],
-                DateTimeOffset.UtcNow);
-        }
-        var volumesTask = GetAsync<VolumeSettingsDocument>("/volumeSettings/classic", cancellationToken);
-        var bindingsTask = GetAsync<List<ChannelBindingDto>>("/classicRedirections", cancellationToken);
-        var selectedPresetsTask = GetAsync<List<SelectedEqPresetDto>>("/configs/selected", cancellationToken);
-        var routingTask = includeRoutingData
-            ? GetAsync<List<DeviceSessionsDto>>("/AudioDeviceRouting", cancellationToken)
-            : Task.FromResult(new List<DeviceSessionsDto>());
-        var presetsTask = includeEqPresets
-            ? GetAllEqPresetsAsync(cancellationToken)
-            : Task.FromResult<IReadOnlyList<EqPreset>>(Array.Empty<EqPreset>());
-
-        var streamerTask = GetStreamerSnapshotSafeAsync(cancellationToken);
-        await Task.WhenAll(modeTask, volumesTask, bindingsTask, routingTask, presetsTask, selectedPresetsTask, streamerTask).ConfigureAwait(false);
-        return new SonarSnapshot(
-            await modeTask.ConfigureAwait(false),
-            MapVolumes(await volumesTask.ConfigureAwait(false)),
-            devices,
-            (await bindingsTask.ConfigureAwait(false)).Select(MapBinding).ToArray(),
-            (await routingTask.ConfigureAwait(false)).Select(MapDeviceSessions).ToArray(),
-            await presetsTask.ConfigureAwait(false),
-            (await selectedPresetsTask.ConfigureAwait(false)).Select(MapSelectedEqPreset).ToArray(),
-            DateTimeOffset.UtcNow,
-            await streamerTask.ConfigureAwait(false));
-    }
-
-    public async Task<IReadOnlyList<ChannelVolume>> GetClassicVolumesAsync(
-        CancellationToken cancellationToken = default)
-    {
-        var document = await GetAsync<VolumeSettingsDocument>("/volumeSettings/classic", cancellationToken)
-            .ConfigureAwait(false);
-        return MapVolumes(document);
-    }
-
-    public async Task<VolumeState> SetChannelVolumeAsync(
-        string channel,
-        float volume,
-        CancellationToken cancellationToken = default)
-    {
-        EnsureVolumeChannel(channel);
-        if (volume is < 0 or > 1 || float.IsNaN(volume))
-        {
-            throw new ArgumentOutOfRangeException(nameof(volume), "Volume must be between 0 and 1.");
-        }
-
-        var value = volume.ToString("R", CultureInfo.InvariantCulture);
-        await PutAsync($"/volumeSettings/classic/{channel}/Volume/{value}", cancellationToken)
-            .ConfigureAwait(false);
-        return await ReadClassicVolumeAsync(channel, cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task<VolumeState> SetChannelMutedAsync(
-        string channel,
-        bool muted,
-        CancellationToken cancellationToken = default)
-    {
-        EnsureVolumeChannel(channel);
-        await PutAsync($"/volumeSettings/classic/{channel}/Mute/{muted.ToString().ToLowerInvariant()}", cancellationToken)
-            .ConfigureAwait(false);
-        return await ReadClassicVolumeAsync(channel, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<ChannelBinding> SetChannelBindingAsync(
@@ -189,69 +113,6 @@ public sealed class SonarClient : ISonarClient, IDisposable
             cancellationToken);
     }
 
-    public async Task<StreamerSnapshot> GetStreamerSnapshotAsync(CancellationToken cancellationToken = default)
-    {
-        var modeTask = GetAsync<string>("/mode", cancellationToken);
-        var volumesTask = GetAsync<StreamerVolumeDocument>("/volumeSettings/streamer", cancellationToken);
-        var redirectionsTask = GetAsync<List<StreamRedirectionDto>>("/streamRedirections", cancellationToken);
-        var monitoringTask = GetAsync<bool>("/streamRedirections/isStreamMonitoringEnabled", cancellationToken);
-        var lockedTask = GetAsync<bool>("/streamRedirections/isStreamMonitoringLocked", cancellationToken);
-        var audioPathTask = GetAsync<string>("/deviceOut/audioPath", cancellationToken);
-        var deviceOutTask = GetAsync<DeviceOutDocument>("/deviceOut", cancellationToken);
-        await Task.WhenAll(
-            modeTask,
-            volumesTask,
-            redirectionsTask,
-            monitoringTask,
-            lockedTask,
-            audioPathTask,
-            deviceOutTask).ConfigureAwait(false);
-
-        var document = await volumesTask.ConfigureAwait(false);
-        var redirections = (await redirectionsTask.ConfigureAwait(false))
-            .Where(redirection => StreamOutputTargets.Contains(redirection.StreamRedirectionId, StringComparer.Ordinal))
-            .ToArray();
-
-        var volumes = new List<StreamerVolume>();
-        foreach (var mix in StreamMixes)
-        {
-            if (TryGetMixState(document.Masters?.Stream, mix, out var master))
-            {
-                volumes.Add(new StreamerVolume(mix, "master", master));
-            }
-
-            foreach (var role in StreamRoles)
-            {
-                if (TryGetMixState(document.Devices?.GetValueOrDefault(role)?.Stream, mix, out var channelState))
-                {
-                    volumes.Add(new StreamerVolume(mix, role, channelState));
-                }
-            }
-        }
-
-        return new StreamerSnapshot(
-            await modeTask.ConfigureAwait(false),
-            volumes,
-            redirections
-                .SelectMany(redirection => (redirection.Status ?? [])
-                    .Where(status => !string.IsNullOrEmpty(status.Role))
-                    .Select(status => new StreamerSource(redirection.StreamRedirectionId!, status.Role!, status.IsEnabled)))
-                .ToArray(),
-            redirections
-                .Select(redirection => new StreamerOutput(
-                    redirection.StreamRedirectionId!,
-                    redirection.DeviceId ?? string.Empty,
-                    redirection.IsRunning))
-                .ToArray(),
-            await monitoringTask.ConfigureAwait(false),
-            await lockedTask.ConfigureAwait(false),
-            await audioPathTask.ConfigureAwait(false),
-            (await deviceOutTask.ConfigureAwait(false)).DeviceOutSettings?
-                .Where(setting => !string.IsNullOrWhiteSpace(setting.Feature))
-                .Select(setting => new DeviceOutFeature(setting.Feature!, new VolumeState(setting.Volume, setting.Mute)))
-                .ToArray() ?? []);
-    }
-
     public async Task<string> GetModeAsync(CancellationToken cancellationToken = default)
     {
         return await GetAsync<string>("/mode", cancellationToken).ConfigureAwait(false);
@@ -271,129 +132,18 @@ public sealed class SonarClient : ISonarClient, IDisposable
         }
     }
 
-    public async Task<VolumeState> SetStreamerVolumeAsync(
-        string mix,
-        string channel,
-        float volume,
-        CancellationToken cancellationToken = default)
-    {
-        EnsureStreamTarget(mix, channel);
-        EnsureVolumeRange(volume);
-        var value = volume.ToString("R", CultureInfo.InvariantCulture);
-        await PutAsync($"/volumeSettings/streamer/{mix}/{channel}/volume/{value}", cancellationToken)
-            .ConfigureAwait(false);
-        return await ReadStreamerVolumeAsync(mix, channel, cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task<VolumeState> SetStreamerMutedAsync(
-        string mix,
-        string channel,
-        bool muted,
-        CancellationToken cancellationToken = default)
-    {
-        EnsureStreamTarget(mix, channel);
-        await PutAsync($"/volumeSettings/streamer/{mix}/{channel}/isMuted/{ToPathBoolean(muted)}", cancellationToken)
-            .ConfigureAwait(false);
-        return await ReadStreamerVolumeAsync(mix, channel, cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task<StreamerSource> SetStreamSourceEnabledAsync(
-        string mix,
-        string role,
-        bool enabled,
-        CancellationToken cancellationToken = default)
-    {
-        EnsureStreamTarget(mix, role);
-        var confirmed = await PutAsync<StreamRedirectionDto>(
-            $"/streamRedirections/{mix}/redirections/{role}/isEnabled/{ToPathBoolean(enabled)}",
-            cancellationToken).ConfigureAwait(false);
-        var status = confirmed.Status?.FirstOrDefault(entry => string.Equals(entry.Role, role, StringComparison.Ordinal));
-        return status is null
-            ? throw new InvalidDataException($"Sonar did not confirm the '{role}' routing change.")
-            : new StreamerSource(mix, role, status.IsEnabled);
-    }
-
-    public async Task<StreamerOutput> SetStreamerOutputDeviceAsync(
-        string mix,
-        string deviceId,
-        CancellationToken cancellationToken = default)
-    {
-        if (!StreamOutputTargets.Contains(mix, StringComparer.Ordinal))
-        {
-            throw new ArgumentException(
-                "Streamer output must be 'streaming', 'monitoring', or 'mic'.",
-                nameof(mix));
-        }
-
-        if (string.IsNullOrWhiteSpace(deviceId))
-        {
-            throw new ArgumentException("A device id is required.", nameof(deviceId));
-        }
-
-        var confirmed = await PutAsync<StreamRedirectionDto>(
-            $"/streamRedirections/{mix}/deviceId/{Uri.EscapeDataString(deviceId)}",
-            cancellationToken).ConfigureAwait(false);
-        if (!string.Equals(confirmed.StreamRedirectionId, mix, StringComparison.Ordinal))
-        {
-            throw new InvalidDataException($"Sonar did not confirm the '{mix}' output device change.");
-        }
-
-        return new StreamerOutput(mix, confirmed.DeviceId ?? deviceId, confirmed.IsRunning);
-    }
-
-    public Task<bool> SetStreamMonitoringEnabledAsync(bool enabled, CancellationToken cancellationToken = default) =>
-        PutAsync<bool>(
-            $"/streamRedirections/isStreamMonitoringEnabled/{ToPathBoolean(enabled)}",
-            cancellationToken);
-
-    public async Task<DeviceOutFeature> SetDeviceOutVolumeAsync(
-        string feature,
-        float volume,
-        CancellationToken cancellationToken = default)
-    {
-        EnsureDeviceOutFeature(feature);
-        EnsureVolumeRange(volume);
-        var value = volume.ToString("R", CultureInfo.InvariantCulture);
-        await PutAsync($"/deviceOut/volume/{Uri.EscapeDataString(feature)}/{value}", cancellationToken)
-            .ConfigureAwait(false);
-        return await ReadDeviceOutFeatureAsync(feature, cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task<DeviceOutFeature> SetDeviceOutMutedAsync(
-        string feature,
-        bool muted,
-        CancellationToken cancellationToken = default)
-    {
-        EnsureDeviceOutFeature(feature);
-        await PutAsync($"/deviceOut/mute/{Uri.EscapeDataString(feature)}/{ToPathBoolean(muted)}", cancellationToken)
-            .ConfigureAwait(false);
-        return await ReadDeviceOutFeatureAsync(feature, cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task SelectAudioPathAsync(string feature, CancellationToken cancellationToken = default)
-    {
-        EnsureDeviceOutFeature(feature);
-        await PutAsync($"/deviceOut/audioPath/{Uri.EscapeDataString(feature)}", cancellationToken)
-            .ConfigureAwait(false);
-        var confirmed = await GetAsync<string>("/deviceOut/audioPath", cancellationToken).ConfigureAwait(false);
-        if (!string.Equals(confirmed, feature, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidDataException(
-                $"Sonar reported '{confirmed}' instead of '{feature}' after the output path switch.");
-        }
-    }
-
     public void Dispose() => _httpClient.Dispose();
 
     /// <summary>
     /// Streamer mode arrived with Sonar 1.104.  A missing endpoint must not take down the
     /// classic panel, so a failed probe degrades to <c>null</c> instead of failing the refresh.
     /// </summary>
-    private async Task<StreamerSnapshot?> GetStreamerSnapshotSafeAsync(CancellationToken cancellationToken)
+    private async Task<StreamerSnapshot?> GetStreamerSnapshotSafeAsync(string mode, CancellationToken cancellationToken,
+        StreamerVolumeDocument? knownVolumes = null)
     {
         try
         {
-            return await GetStreamerSnapshotAsync(cancellationToken).ConfigureAwait(false);
+            return await GetStreamerSnapshotAsync(mode, cancellationToken, knownVolumes).ConfigureAwait(false);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested &&
                                           exception is HttpRequestException or TaskCanceledException or JsonException or InvalidDataException)
@@ -434,9 +184,9 @@ public sealed class SonarClient : ISonarClient, IDisposable
         string mix,
         out VolumeState state)
     {
-        if (states is not null && states.TryGetValue(mix, out var dto) && dto is not null)
+        if (states is not null && states.TryGetValue(mix, out var dto) && dto?.ToDomain() is { } valid)
         {
-            state = dto.ToDomain();
+            state = valid;
             return true;
         }
 
@@ -485,6 +235,19 @@ public sealed class SonarClient : ISonarClient, IDisposable
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         return await JsonSerializer.DeserializeAsync<T>(stream, _jsonOptions, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidDataException($"Sonar returned an empty JSON response for {path}.");
+    }
+
+    private async Task<T> GetOptionalAsync<T>(string path, T fallback, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await GetAsync<T>(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
+            ex is HttpRequestException or TaskCanceledException or JsonException or InvalidDataException)
+        {
+            return fallback;
+        }
     }
 
     private async Task PutAsync(string path, CancellationToken cancellationToken)
@@ -536,16 +299,16 @@ public sealed class SonarClient : ISonarClient, IDisposable
     private static IReadOnlyList<ChannelVolume> MapVolumes(VolumeSettingsDocument document)
     {
         var result = new List<ChannelVolume>();
-        if (document.Masters?.Classic is not null)
+        if (document.Masters?.Classic?.ToDomain() is { } master)
         {
-            result.Add(new ChannelVolume("master", document.Masters.Classic.ToDomain()));
+            result.Add(new ChannelVolume("master", master));
         }
 
         if (document.Devices is not null)
         {
-            result.AddRange(document.Devices
-                .Where(pair => pair.Value.Classic is not null)
-                .Select(pair => new ChannelVolume(pair.Key, pair.Value.Classic!.ToDomain())));
+            foreach (var (channel, branch) in document.Devices)
+                if (branch.Classic?.ToDomain() is { } state)
+                    result.Add(new ChannelVolume(channel, state));
         }
 
         return result;
@@ -629,87 +392,4 @@ public sealed class SonarClient : ISonarClient, IDisposable
         }
     }
 
-    internal sealed record VolumeSettingsDocument(
-        [property: JsonPropertyName("masters")] VolumeBranches? Masters,
-        [property: JsonPropertyName("devices")] Dictionary<string, VolumeBranches>? Devices);
-
-    internal sealed record VolumeBranches(
-        [property: JsonPropertyName("classic")] VolumeStateDto? Classic);
-
-    internal sealed record VolumeStateDto(
-        [property: JsonPropertyName("volume")] float Volume,
-        [property: JsonPropertyName("muted")] bool Muted)
-    {
-        public VolumeState ToDomain() => new(Volume, Muted);
-    }
-
-    internal sealed record AudioDeviceDto(
-        [property: JsonPropertyName("friendlyName")] string? FriendlyName,
-        [property: JsonPropertyName("id")] string? Id,
-        [property: JsonPropertyName("dataFlow")] string? DataFlow,
-        [property: JsonPropertyName("role")] string? Role,
-        [property: JsonPropertyName("state")] string? State,
-        [property: JsonPropertyName("isVad")] bool IsVad);
-
-    internal sealed record ChannelBindingDto(
-        [property: JsonPropertyName("id")] string? Id,
-        [property: JsonPropertyName("deviceId")] string? DeviceId,
-        [property: JsonPropertyName("isRunning")] bool IsRunning);
-
-    internal sealed record EqPresetDto(
-        [property: JsonPropertyName("id")] string? Id,
-        [property: JsonPropertyName("name")] string? Name,
-        [property: JsonPropertyName("isFavorite")] bool IsFavorite,
-        [property: JsonPropertyName("favoritePosition")] int FavoritePosition);
-
-    internal sealed record SelectedEqPresetDto(
-        [property: JsonPropertyName("id")] string? Id,
-        [property: JsonPropertyName("name")] string? Name,
-        [property: JsonPropertyName("virtualAudioDevice")] string? VirtualAudioDevice);
-
-    internal sealed record DeviceSessionsDto(
-        [property: JsonPropertyName("deviceId")] string? DeviceId,
-        [property: JsonPropertyName("role")] string? Role,
-        [property: JsonPropertyName("dataFlow")] string? DataFlow,
-        [property: JsonPropertyName("audioSessions")] List<AudioSessionDto>? AudioSessions);
-
-    internal sealed record AudioSessionDto(
-        [property: JsonPropertyName("id")] string? Id,
-        [property: JsonPropertyName("processName")] string? ProcessName,
-        [property: JsonPropertyName("processId")] int ProcessId,
-        [property: JsonPropertyName("displayName")] string? DisplayName,
-        [property: JsonPropertyName("state")] string? State,
-        [property: JsonPropertyName("isSystemSound")] bool IsSystemSound,
-        [property: JsonPropertyName("routingErrorDetected")] bool RoutingErrorDetected);
-
-    internal sealed record StreamerVolumeDocument(
-        [property: JsonPropertyName("masters")] StreamerMastersDto? Masters,
-        [property: JsonPropertyName("devices")] Dictionary<string, StreamerChannelBranchesDto>? Devices);
-
-    internal sealed record StreamerMastersDto(
-        [property: JsonPropertyName("stream")] Dictionary<string, VolumeStateDto?>? Stream,
-        [property: JsonPropertyName("classic")] VolumeStateDto? Classic);
-
-    internal sealed record StreamerChannelBranchesDto(
-        [property: JsonPropertyName("stream")] Dictionary<string, VolumeStateDto?>? Stream,
-        [property: JsonPropertyName("classic")] VolumeStateDto? Classic);
-
-    internal sealed record StreamRedirectionDto(
-        [property: JsonPropertyName("streamRedirectionId")] string? StreamRedirectionId,
-        [property: JsonPropertyName("deviceId")] string? DeviceId,
-        [property: JsonPropertyName("status")] List<StreamRedirectionStatusDto>? Status,
-        [property: JsonPropertyName("isRunning")] bool IsRunning);
-
-    internal sealed record StreamRedirectionStatusDto(
-        [property: JsonPropertyName("role")] string? Role,
-        [property: JsonPropertyName("isEnabled")] bool IsEnabled);
-
-    internal sealed record DeviceOutDocument(
-        [property: JsonPropertyName("selectedDeviceOut")] string? SelectedDeviceOut,
-        [property: JsonPropertyName("deviceOutSettings")] List<DeviceOutSettingDto>? DeviceOutSettings);
-
-    internal sealed record DeviceOutSettingDto(
-        [property: JsonPropertyName("volume")] float Volume,
-        [property: JsonPropertyName("mute")] bool Mute,
-        [property: JsonPropertyName("feature")] string? Feature);
 }

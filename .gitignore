@@ -28,6 +28,9 @@ coverage.*
 .dotnet-cli/
 .nuget-packages/
 
+# WorkBuddy workspace data
+.workbuddy/
+
 # Logs and temporary files
 logs/
 *.log

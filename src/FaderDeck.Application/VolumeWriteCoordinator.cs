@@ -2,158 +2,104 @@ using FaderDeck.Domain;
 
 namespace FaderDeck.Application;
 
-public sealed class VolumeWriteCoordinator : IAsyncDisposable
+public sealed record MixerLevelChange(string Channel, float Volume, bool IsFinal,
+    IReadOnlyDictionary<string, int>? ChannelTargets = null);
+
+public sealed class VolumeWriteCoordinator(
+    Func<MixerLevelChange, CancellationToken, Task<VolumeState>> writeAsync,
+    TimeSpan? minimumInterval = null) : IAsyncDisposable
 {
     private readonly object _sync = new();
-    private readonly Dictionary<string, ChannelWriteState> _channels = [];
-    private readonly Func<string, float, CancellationToken, Task<VolumeState>> _writeAsync;
-    private readonly TimeSpan _minimumInterval;
-    private readonly CancellationTokenSource _lifetimeCancellation = new();
+    private readonly LinkedList<MixerLevelChange> _pending = new();
+    private readonly CancellationTokenSource _stop = new();
+    private Task? _worker;
+    private string? _active;
 
-    public VolumeWriteCoordinator(
-        Func<string, float, CancellationToken, Task<VolumeState>> writeAsync,
+    public VolumeWriteCoordinator(Func<string, float, CancellationToken, Task<VolumeState>> writeAsync,
         TimeSpan? minimumInterval = null)
-    {
-        _writeAsync = writeAsync;
-        _minimumInterval = minimumInterval ?? TimeSpan.FromMilliseconds(75);
-    }
+        : this((change, token) => writeAsync(change.Channel, change.Volume, token), minimumInterval) { }
 
     public event Action<string, VolumeState, bool>? WriteCompleted;
-
     public event Action<string, Exception>? WriteFailed;
 
-    public void Queue(string channel, float volume, bool isFinal)
+    public bool IsBusy
     {
-        if (string.IsNullOrWhiteSpace(channel))
-        {
-            throw new ArgumentException("A channel is required.", nameof(channel));
-        }
+        get { lock (_sync) return _active is not null || _pending.Count > 0; }
+    }
 
-        if (volume is < 0 or > 1 || float.IsNaN(volume))
-        {
+    public bool HasPending(string key)
+    {
+        lock (_sync) return _active == key || _pending.Any(change => change.Channel == key);
+    }
+
+    public Task WaitForWritesAsync()
+    {
+        lock (_sync) return _active is null && _pending.Count == 0 ? Task.CompletedTask : _worker!;
+    }
+
+    public void Queue(string channel, float volume, bool isFinal, IReadOnlyDictionary<string, int>? targets = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(channel);
+        if (!float.IsFinite(volume) || volume is < 0 or > 1)
             throw new ArgumentOutOfRangeException(nameof(volume));
-        }
 
         lock (_sync)
         {
-            if (!_channels.TryGetValue(channel, out var state))
-            {
-                state = new ChannelWriteState();
-                _channels.Add(channel, state);
-            }
+            if (_stop.IsCancellationRequested) return;
+            var next = new MixerLevelChange(channel, volume, isFinal, targets);
+            if (_pending.Last is { } tail && tail.Value.Channel == channel && !tail.Value.IsFinal)
+                tail.Value = next;
+            else
+                _pending.AddLast(next);
+            _worker ??= Task.Run(DrainAsync);
+        }
+    }
 
-            state.LatestVolume = volume;
-            state.HasPendingValue = true;
-            state.HasFinalValue |= isFinal;
-            if (!state.IsRunning)
+    private async Task DrainAsync()
+    {
+        while (!_stop.IsCancellationRequested)
+        {
+            MixerLevelChange next;
+            lock (_sync)
             {
-                state.IsRunning = true;
-                state.LoopTask = Task.Run(() => RunChannelAsync(channel, state, _lifetimeCancellation.Token));
+                if (_pending.First is not { } head)
+                {
+                    _worker = null;
+                    return;
+                }
+                next = head.Value;
+                _pending.RemoveFirst();
+                _active = next.Channel;
             }
+            try
+            {
+                var state = await writeAsync(next, _stop.Token).ConfigureAwait(false);
+                lock (_sync) _active = null;
+                WriteCompleted?.Invoke(next.Channel, state, next.IsFinal);
+            }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested) { return; }
+            catch (Exception ex)
+            {
+                lock (_sync) _active = null;
+                WriteFailed?.Invoke(next.Channel, ex);
+            }
+            // Each write includes a mixer readback. Space consecutive requests even
+            // across mouse-up events while the UI continues to preview immediately.
+            await Task.Delay(minimumInterval ?? TimeSpan.FromMilliseconds(200), _stop.Token).ConfigureAwait(false);
         }
     }
 
     public async ValueTask DisposeAsync()
     {
-        _lifetimeCancellation.Cancel();
-        Task[] tasks;
+        Task? worker;
         lock (_sync)
         {
-            tasks = _channels.Values
-                .Select(state => state.LoopTask)
-                .Where(task => task is not null)
-                .Cast<Task>()
-                .ToArray();
+            _stop.Cancel();
+            _pending.Clear();
+            worker = _worker;
         }
-
-        try
-        {
-            await Task.WhenAll(tasks).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-
-        _lifetimeCancellation.Dispose();
-    }
-
-    private async Task RunChannelAsync(
-        string channel,
-        ChannelWriteState state,
-        CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            float volume;
-            bool isFinal;
-            TimeSpan delay;
-            lock (_sync)
-            {
-                if (!state.HasPendingValue)
-                {
-                    state.IsRunning = false;
-                    state.LoopTask = null;
-                    return;
-                }
-
-                volume = state.LatestVolume;
-                isFinal = state.HasFinalValue;
-                state.HasPendingValue = false;
-                state.HasFinalValue = false;
-                var elapsed = DateTimeOffset.UtcNow - state.LastWriteStartedAt;
-                delay = isFinal || elapsed >= _minimumInterval
-                    ? TimeSpan.Zero
-                    : _minimumInterval - elapsed;
-            }
-
-            if (delay > TimeSpan.Zero)
-            {
-                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-                lock (_sync)
-                {
-                    if (state.HasPendingValue)
-                    {
-                        volume = state.LatestVolume;
-                        isFinal |= state.HasFinalValue;
-                        state.HasPendingValue = false;
-                        state.HasFinalValue = false;
-                    }
-                }
-            }
-
-            try
-            {
-                lock (_sync)
-                {
-                    state.LastWriteStartedAt = DateTimeOffset.UtcNow;
-                }
-
-                var confirmed = await _writeAsync(channel, volume, cancellationToken).ConfigureAwait(false);
-                WriteCompleted?.Invoke(channel, confirmed, isFinal);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception exception)
-            {
-                WriteFailed?.Invoke(channel, exception);
-            }
-        }
-    }
-
-    private sealed class ChannelWriteState
-    {
-        public float LatestVolume { get; set; }
-
-        public bool HasPendingValue { get; set; }
-
-        public bool HasFinalValue { get; set; }
-
-        public bool IsRunning { get; set; }
-
-        public DateTimeOffset LastWriteStartedAt { get; set; } = DateTimeOffset.MinValue;
-
-        public Task? LoopTask { get; set; }
+        try { if (worker is not null) await worker.ConfigureAwait(false); }
+        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+        _stop.Dispose();
     }
 }

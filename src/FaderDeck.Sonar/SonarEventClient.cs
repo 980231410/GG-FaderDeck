@@ -88,37 +88,42 @@ public sealed class SonarEventClient : IAsyncDisposable
     {
         using var document = JsonDocument.Parse(message);
         var root = document.RootElement;
-        if (!root.TryGetProperty("event", out var eventName) ||
-            eventName.GetString() != VolumeEventName ||
-            !root.TryGetProperty("data", out var data))
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("event", out var eventName) ||
+            eventName.ValueKind != JsonValueKind.String || eventName.GetString() != VolumeEventName ||
+            !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
         {
             return Array.Empty<ChannelVolumeUpdate>();
         }
 
         var updates = new List<ChannelVolumeUpdate>();
-        if (data.TryGetProperty("masters", out var masters) &&
-            masters.TryGetProperty("classic", out var masterClassic))
-        {
-            updates.Add(ParseChannelUpdate("master", masterClassic));
-        }
+        if (data.TryGetProperty("masters", out var masters))
+            AddChannel("master", masters);
 
         if (data.TryGetProperty("devices", out var devices) && devices.ValueKind == JsonValueKind.Object)
         {
             foreach (var device in devices.EnumerateObject())
             {
-                if (device.Value.TryGetProperty("classic", out var classic))
-                {
-                    updates.Add(ParseChannelUpdate(device.Name, classic));
-                }
+                AddChannel(device.Name, device.Value);
             }
         }
 
         return updates.Where(update => update.Volume.HasValue || update.Muted.HasValue).ToArray();
+
+        void AddChannel(string channel, JsonElement branch)
+        {
+            if (branch.ValueKind != JsonValueKind.Object) return;
+            if (branch.TryGetProperty("classic", out var classic) && classic.ValueKind == JsonValueKind.Object)
+                updates.Add(ParseChannelUpdate(channel, classic));
+            if (!branch.TryGetProperty("stream", out var stream) || stream.ValueKind != JsonValueKind.Object) return;
+            foreach (var mix in stream.EnumerateObject())
+                if (mix.Name is "streaming" or "monitoring" && mix.Value.ValueKind == JsonValueKind.Object)
+                    updates.Add(ParseChannelUpdate(channel, mix.Value) with { Mix = mix.Name });
+        }
     }
 
     private static ChannelVolumeUpdate ParseChannelUpdate(string channel, JsonElement classic)
     {
-        float? volume = classic.TryGetProperty("volume", out var volumeElement) && volumeElement.TryGetSingle(out var value)
+        float? volume = classic.TryGetProperty("volume", out var volumeElement) && volumeElement.ValueKind == JsonValueKind.Number && volumeElement.TryGetSingle(out var value) && float.IsFinite(value) && value is >= 0 and <= 1
             ? value
             : null;
         bool? muted = classic.TryGetProperty("muted", out var mutedElement) &&

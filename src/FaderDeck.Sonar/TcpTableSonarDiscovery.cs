@@ -62,6 +62,10 @@ public sealed class TcpTableSonarDiscovery : ISonarDiscovery
                     return new SonarEndpoint(baseAddress, "windows-tcp-table", candidate.ProcessId);
                 }
             }
+            catch (JsonException)
+            {
+                // An unrelated loopback service may return HTML or a JSON object.
+            }
             catch (HttpRequestException)
             {
                 // Another listener owned by the process was not the Sonar HTTP service.

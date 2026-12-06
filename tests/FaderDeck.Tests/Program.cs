@@ -10,13 +10,20 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("TCP discovery finds a Sonar-shaped listener", TcpDiscoveryFindsListener),
     ("Sonar client rejects non-loopback endpoints", ClientRejectsRemoteEndpoint),
     ("Sonar client validates write commands", ClientValidatesWriteCommands),
+    ("Empty GG catalog defers all mixer reads (simulated transport)", EmptyGgCatalog),
     ("Empty device catalog skips mixer and routing queries", EmptyCatalogDuringHotPlug),
+    ("Playing in streamer mode survives a monitor-only device transition", StreamerDeviceTransition),
+    ("Mode-only change skips device wait and checks the target mixer", ModeOnlyTransition),
+    ("Streamer events preserve independent mixes and partial updates", StreamerEvents),
+    ("Boot with an already-connected headset waits for Sonar and recovers", HeadsetAtBoot),
     ("Sonar event client builds a loopback socket address", EventClientBuildsSocketAddress),
     ("Sonar event client parses partial volume events", EventClientParsesPartialVolumeEvent),
     ("Sonar event client ignores unrelated events", EventClientIgnoresUnrelatedEvent),
     ("Virtual endpoint mapping selects the correct data flow", VirtualEndpointMappingSelectsDataFlow),
     ("Slider track clicks map to absolute volume", SliderTrackClicksMapToVolume),
+    ("Mode switch waits for the last queued mixer write", ModeWaitsForFinalWrite),
     ("Volume writes collapse intermediate values", VolumeWritesCollapseIntermediateValues),
+    ("Mixer master ratios, zero reset, isolated channels and mute", MixerLevelTests.RunAsync),
     ("Blocked endpoint I/O drops stale results and coalesces writes", EndpointHotPlugDuringRead),
     ("Routing composer separates unrouted applications", RoutingComposerSeparatesUnrouted)
 };
@@ -76,6 +83,15 @@ static async Task ClientValidatesWriteCommands()
     AssertThrows<ArgumentException>(() => client.RouteApplicationAsync("invalid", "device", 1));
 }
 
+static async Task EmptyGgCatalog()
+{
+    using var transport = new PlaybackTransport { Devices = [], VirtualReady = false };
+    using var client = new SonarClient(new Uri("http://127.0.0.1:12345"), transport, null);
+    var snapshot = await client.GetSnapshotAsync();
+    Assert(snapshot.WaitingForDevices && transport.Paths.SequenceEqual(["/audioDevices", "/mode"]),
+        "An empty GG device catalog triggered mixer reads.");
+}
+
 static async Task EmptyCatalogDuringHotPlug()
 {
     using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -98,6 +114,96 @@ static async Task EmptyCatalogDuringHotPlug()
     var snapshot = await snapshotTask;
     Assert(snapshot.Mode == "stream" && snapshot.Devices.Count == 0 && snapshot.Streamer is null,
         "Expected a waiting snapshot while Sonar rebuilds its endpoints.");
+}
+
+static async Task StreamerDeviceTransition()
+{
+    var clock = new TestClock();
+    var topology = new DeviceTopology(clock);
+    using var transport = new PlaybackTransport();
+    using var client = new SonarClient(new Uri("http://127.0.0.1:12345"), transport, null);
+    Task<SonarSnapshot> Refresh() => client.GetSnapshotAsync(false, false, default, topology);
+
+    await Refresh();
+    clock.Advance();
+    Assert((await Refresh()).Streamer is not null, "Optional hardware output failure hid the streamer.");
+    foreach (var devices in new[] { new[] { "monitor" }, new[] { "monitor", "headset" } })
+    {
+        transport.Devices = devices;
+        transport.Paths.Clear();
+        var pending = await Refresh();
+        Assert(pending.WaitingForDevices && pending.Mode == "stream", "Transient topology changed the mode.");
+        Assert(transport.Paths.SequenceEqual(["/audioDevices", "/mode"]), "Mixer requests during a device transition.");
+    }
+    clock.Advance();
+    transport.Devices = ["headset", "monitor"];
+    transport.StreamerAvailable = false;
+    var partial = await Refresh();
+    Assert(!partial.WaitingForDevices && partial.Mode == "stream" && partial.Streamer is null,
+        "A missing streamer read must preserve the known mode.");
+    transport.StreamerAvailable = true;
+    var recovered = await Refresh();
+    Assert(recovered.Streamer?.Outputs.Single().DeviceId == "headset", "The refreshed headset binding was lost.");
+    Assert(!transport.Paths.Any(path => path.Contains("classic", StringComparison.OrdinalIgnoreCase)),
+        "The streamer refresh should not depend on classic endpoints.");
+}
+
+static async Task ModeOnlyTransition()
+{
+    var clock = new TestClock();
+    var topology = new DeviceTopology(clock);
+    using var transport = new PlaybackTransport { Mode = "classic" };
+    using var client = new SonarClient(new Uri("http://127.0.0.1:12345"), transport, null);
+    Task<SonarSnapshot> Refresh() => client.GetSnapshotAsync(false, false, default, topology);
+    await Refresh();
+    clock.Advance();
+    Assert((await Refresh()).Volumes.Count > 0, "Classic mixer failed to initialize.");
+    transport.Mode = "stream";
+    transport.LevelsReady = false;
+    Assert((await Refresh()).WaitingForMixer, "New mode bypassed mixer validation.");
+    transport.LevelsReady = true;
+    Assert((await Refresh()).Streamer is not null, "Pure mode change incurred device stabilization.");
+    transport.Mode = "classic";
+    transport.Devices = ["headset"];
+    Assert((await Refresh()).WaitingForDevices, "Mode switch suppressed simultaneous hotplug.");
+}
+
+static Task StreamerEvents()
+{
+    var updates = SonarEventClient.ParseVolumeEvent("""
+        {"event":"SONAR_EVENT_VOLUME_DATA","data":{"devices":{"game":{"stream":{
+        "monitoring":{"muted":true},"streaming":{"volume":0.25}}}}}}
+        """);
+    Assert(updates.SequenceEqual([new ChannelVolumeUpdate("game", null, true) { Mix = "monitoring" },
+        new ChannelVolumeUpdate("game", 0.25f, null) { Mix = "streaming" }]), "Streamer event lost mix or partial state.");
+    return Task.CompletedTask;
+}
+
+static async Task HeadsetAtBoot()
+{
+    foreach (var mode in new[] { "classic", "stream" })
+    {
+        var clock = new TestClock();
+        var topology = new DeviceTopology(clock);
+        using var transport = new PlaybackTransport { Mode = mode, Devices = ["headset"], VirtualReady = false };
+        using var client = new SonarClient(new Uri("http://127.0.0.1:12345"), transport, null);
+        Task<SonarSnapshot> Refresh() => client.GetSnapshotAsync(false, false, default, topology);
+        Assert((await Refresh()).WaitingForDevices, "Skipped initial topology check.");
+        clock.Advance();
+        transport.Paths.Clear();
+        Assert((await Refresh()).WaitingForMixer, "Physical headset was mistaken for a ready mixer.");
+        Assert(transport.Paths.SequenceEqual(["/audioDevices", "/mode"]), "Probed the mixer before virtual endpoints appeared.");
+        transport.VirtualReady = true;
+        await Refresh();
+        clock.Advance();
+        transport.LevelsReady = false;
+        Assert((await Refresh()).WaitingForMixer, "Missing levels were displayed as zero.");
+        transport.LevelsReady = true;
+        var ready = await Refresh();
+        Assert(!ready.WaitingForDevices && !ready.WaitingForMixer, "Recovery required reconnecting the headset.");
+        Assert(mode == "classic" ? ready.Volumes.Any(v => v.State.Volume == 0)
+            : ready.Streamer!.Volumes.Any(v => v.State.Volume == 0), "Legitimate zero level was discarded.");
+    }
 }
 
 static Task EventClientBuildsSocketAddress()
@@ -169,12 +275,35 @@ static Task SliderTrackClicksMapToVolume()
     return Task.CompletedTask;
 }
 
+static async Task ModeWaitsForFinalWrite()
+{
+    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var applied = new List<float>();
+    await using var writer = new VolumeWriteCoordinator(async (change, token) =>
+    {
+        entered.TrySetResult();
+        await release.Task.WaitAsync(token);
+        applied.Add(change.Volume);
+        return new VolumeState(change.Volume, false);
+    }, TimeSpan.Zero);
+    writer.Queue("game", 0.4f, false);
+    await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    writer.Queue("game", 0.6f, true);
+    var drained = writer.WaitForWritesAsync();
+    Assert(!drained.IsCompleted, "Transition proceeded while the first write was blocked.");
+    release.SetResult();
+    await drained.WaitAsync(TimeSpan.FromSeconds(2));
+    Assert(applied.SequenceEqual([0.4f, 0.6f]) && !writer.IsBusy, "Lost the final value before switching.");
+}
+
 static async Task VolumeWritesCollapseIntermediateValues()
 {
     var writes = new List<float>();
     var writeLock = new object();
-    await using var coordinator = new VolumeWriteCoordinator(async (_, volume, cancellationToken) =>
+    await using var coordinator = new VolumeWriteCoordinator(async (change, cancellationToken) =>
     {
+        var volume = change.Volume;
         lock (writeLock)
         {
             writes.Add(volume);
@@ -300,4 +429,51 @@ file sealed class StubDiscovery(SonarEndpoint? endpoint) : ISonarDiscovery
 {
     public Task<SonarEndpoint?> DiscoverAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult(endpoint);
+}
+
+file sealed class TestClock : TimeProvider
+{
+    private long _timestamp;
+    public override long GetTimestamp() => _timestamp;
+    public void Advance() => _timestamp += TimestampFrequency * 2;
+}
+
+file sealed class PlaybackTransport : HttpMessageHandler
+{
+    public string Mode { get; set; } = "stream";
+    public bool VirtualReady { get; set; } = true;
+    public bool LevelsReady { get; set; } = true;
+    public string[] Devices { get; set; } = ["speaker", "monitor"];
+    public List<string> Paths { get; } = [];
+    public bool StreamerAvailable { get; set; } = true;
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (request.Method != HttpMethod.Get)
+            throw new InvalidOperationException("A passive refresh attempted a write.");
+        var path = request.RequestUri!.AbsolutePath;
+        Paths.Add(path);
+        string? json = path switch
+        {
+            "/audioDevices" => System.Text.Json.JsonSerializer.Serialize((VirtualReady ? Devices.Append("sonar-game") : Devices)
+                .Select(id => new { id, state = "active", dataFlow = "render", isVad = id == "sonar-game" })),
+            "/mode" => System.Text.Json.JsonSerializer.Serialize(Mode),
+            "/classicRedirections" => "[]",
+            "/volumeSettings/classic" => LevelsReady
+                ? """{"masters":{"classic":{"volume":0}},"devices":{"game":{"classic":{"volume":0}}}}"""
+                : """{"masters":{"classic":{"muted":false}}}""",
+            "/volumeSettings/streamer" => !StreamerAvailable ? null : LevelsReady
+                ? """{"masters":{"stream":{"streaming":{"volume":0},"monitoring":{"volume":0}}},"devices":{"game":{"stream":{"streaming":{"volume":0},"monitoring":{"volume":0}}}}}"""
+                : "{}",
+            "/configs/selected" => "[]",
+            "/streamRedirections" => """[{"streamRedirectionId":"monitoring","deviceId":"headset","isRunning":true}]""",
+            "/streamRedirections/isStreamMonitoringEnabled" or "/streamRedirections/isStreamMonitoringLocked" => "false",
+            "/deviceOut" or "/deviceOut/audioPath" => null,
+            _ => throw new InvalidOperationException($"Unexpected endpoint {path}.")
+        };
+        return Task.FromResult(new HttpResponseMessage(json is null ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK)
+        {
+            Content = new StringContent(json ?? "")
+        });
+    }
 }

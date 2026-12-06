@@ -17,8 +17,9 @@ Windows 托盘混音面板，为 SteelSeries GG / Sonar 提供更快的通道音
 **经典模式**（对应 Sonar 的 classic 混音）
 
 - 主音量、游戏、聊天、媒体、辅助、麦克风 六条通道的音量、静音、输出/输入设备绑定
-- 快速切换 EQ 预设：收藏优先，其余滚动加载并可搜索
-- 主音量拖动时其余通道按比例跟随，与 Sonar 服务端语义一致
+- 经典和主播模式的 EQ 下拉栏将当前通道的 Custom 固定在首位，其余只列出 GG 收藏的预设，按收藏顺序排列
+- 主音量按各通道原有比例缩放。例如主音量从 100% 降到 50%，游戏 80% 和媒体 60% 分别变成 40% 和 30%。主音量降到 0 后再提高，各通道从 0 按 1:1 跟随。
+- 单独调整某一通道只写入该通道。主音量和分通道的喇叭按钮只切换静音，保留滑块和百分比。主播模式的这两项操作只作用于当前混音。
 
 **主播模式**（对应 Sonar 的 Streamer mode）
 
@@ -36,7 +37,7 @@ Windows 托盘混音面板，为 SteelSeries GG / Sonar 提供更快的通道音
 **实时同步**
 
 - 通过 Sonar 的 WebSocket 事件同步音量；键盘媒体键或 GG 内的改动会自动反映到面板
-- 调整音量时通过 Windows 虚拟端点写入，让 GG 也能及时跟随
+- 混音音量和静音通过 Sonar 的独立接口写入，主播模式下的物理设备音量通过 Windows 音频端点读写
 - 连接异常自动重连，并降级为低频 HTTP 轮询
 
 ## 截图
@@ -61,12 +62,12 @@ Windows 托盘混音面板，为 SteelSeries GG / Sonar 提供更快的通道音
 
 ## 下载
 
-从 [v1.0.5 Release](https://github.com/980231410/GG-FaderDeck/releases/tag/v1.0.5) 下载 Windows x64 版本。
+2.0Beta 为测试版，尚未在任何实体机器上进行实机测试。请前往 [GitHub Releases](https://github.com/980231410/GG-FaderDeck/releases) 下载。
 
 | 文件 | 适用环境 |
 | --- | --- |
-| `FaderDeck-1.0.5-win-x64.exe`（thin 版） | 已安装 .NET 8 Desktop Runtime x64 |
-| `FaderDeck-1.0.5-win-x64-standalone.exe`（自包含版） | 内置运行时，下载后即可运行 |
+| `FaderDeck-2.0Beta-win-x64.exe`（thin 版） | 已安装 .NET 8 Desktop Runtime x64 |
+| `FaderDeck-2.0Beta-win-x64-standalone.exe`（自包含版） | 内置运行时，下载后即可运行 |
 
 自包含版内存更高，是因为整套 .NET + WPF 程序集被打进同一个 bundle，运行时必须常驻内存；thin 版由已安装的运行时按需加载。两者功能一致。
 
@@ -74,14 +75,15 @@ standalone 版首次运行会把 WPF 原生库解压到 `%TEMP%\.net\<应用名>
 
 ```text
 set DOTNET_BUNDLE_EXTRACT_BASE_DIR=D:\some-writable-dir
-FaderDeck-1.0.5-win-x64-standalone.exe
+FaderDeck-2.0Beta-win-x64-standalone.exe
 ```
 
 ## 从源码构建
 
 ```powershell
 dotnet build FaderDeck.sln
-dotnet run --project tests/FaderDeck.Tests        # 单元测试
+dotnet run --project tests/FaderDeck.Tests        # 核心逻辑和本机连接测试
+dotnet run --project tests/FaderDeck.UiTests      # Windows 界面回归测试
 dotnet run --project src/FaderDeck.Probe          # 打印当前 Sonar 状态
 dotnet run --project src/FaderDeck.App            # 启动面板
 ```

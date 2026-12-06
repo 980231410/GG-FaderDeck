@@ -2,6 +2,10 @@ namespace FaderDeck.Application;
 
 public static class VolumeSliderMath
 {
+    public static int ScaleChannel(int channelAtStart, double masterAtStart, double masterNow) =>
+        (int)Math.Round(Math.Clamp(masterAtStart <= 0 ? masterNow : channelAtStart * masterNow / masterAtStart,
+            0d, 100d));
+
     public static double ValueFromTrackPosition(
         double position,
         double trackWidth,
