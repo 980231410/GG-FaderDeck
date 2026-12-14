@@ -12,7 +12,9 @@ Windows 托盘混音面板，为 SteelSeries GG / Sonar 提供更快的通道音
 
 > 名称中的 "GG" 仅用于说明本工具配合 SteelSeries GG 使用，不表示任何官方关系。
 
-**2.0 开发版**支持按当前用户安装，也可构建自包含便携版。登录时可单独启动 FD，或由 FD 等待耳机连接稳定后再启动 GG。[选择版本](#选择版本) · [从源码构建](#从源码构建) · [更新日志](CHANGELOG.md)
+**[下载 GG FaderDeck 2.0](https://github.com/980231410/GG-FaderDeck/releases/tag/v2.0)** · [选择版本](#选择版本) · [从源码构建](#从源码构建) · [更新日志](CHANGELOG.md)
+
+2.0 提供按当前用户安装的安装版和自包含便携版。登录时可单独启动 FD，或由 FD 等待耳机连接稳定后再启动 GG。
 
 ## 功能
 
@@ -93,12 +95,12 @@ Windows 托盘混音面板，为 SteelSeries GG / Sonar 提供更快的通道音
 
 ## 选择版本
 
-2.0 尚未正式发布。下列文件可由本仓库的[构建脚本](tools/Build-Release.ps1)生成，已发布的历史版本见 [GitHub Releases](https://github.com/980231410/GG-FaderDeck/releases)。
+Windows 10 / 11 x64 用户可从下表选择一个版本。两份 EXE 均未数字签名。[2.0 发布说明](docs/releases/2.0.md) · [历史版本](https://github.com/980231410/GG-FaderDeck/releases)
 
 | 文件 | 使用方式 |
 | --- | --- |
-| `FaderDeck-2.0-Setup.exe` | 推荐。以普通用户身份运行，默认安装到 `%LOCALAPPDATA%\Programs\GG FaderDeck` |
-| `FaderDeck-2.0-Portable.exe` | 自包含单文件，直接运行，无需安装 .NET |
+| [FaderDeck-2.0-Setup.exe](https://github.com/980231410/GG-FaderDeck/releases/download/v2.0/FaderDeck-2.0-Setup.exe) | 推荐。以普通用户身份运行，默认安装到 `%LOCALAPPDATA%\Programs\GG FaderDeck` |
+| [FaderDeck-2.0-Portable.exe](https://github.com/980231410/GG-FaderDeck/releases/download/v2.0/FaderDeck-2.0-Portable.exe) | 自包含单文件，直接运行，无需安装 .NET |
 
 首次安装默认只创建开始菜单快捷方式。桌面快捷方式、登录启动和安装后运行均需手动勾选。升级前请从托盘退出 FD。安装程序沿用原目录和快捷方式选择，并读取实际登录设置。要从已有便携版转移延迟设置，请勾选登录启动并确认转移。卸载时保留其他副本、用户文件、手动启动项、共享运行时和 GG。
 
