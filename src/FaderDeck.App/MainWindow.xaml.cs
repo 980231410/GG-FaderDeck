@@ -33,7 +33,6 @@ public partial class MainWindow : Window
         new GgCoreDiscovery(),
         new TcpTableSonarDiscovery()
     ]);
-    private DeviceTopology _topology = new();
     private int _failedRefreshes;
     private DateTimeOffset _trayInterestUntil;
     private DateTimeOffset _lastTrayRefresh;

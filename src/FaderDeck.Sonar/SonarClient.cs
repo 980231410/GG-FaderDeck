@@ -145,8 +145,8 @@ public sealed partial class SonarClient : ISonarClient, IDisposable
         {
             return await GetStreamerSnapshotAsync(mode, cancellationToken, knownVolumes).ConfigureAwait(false);
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested &&
-                                          exception is HttpRequestException or TaskCanceledException or JsonException or InvalidDataException)
+        catch (Exception exception) when (mode != "stream" && !cancellationToken.IsCancellationRequested &&
+                                          exception is HttpRequestException or TimeoutException or TaskCanceledException or JsonException or InvalidDataException)
         {
             return null;
         }
@@ -230,11 +230,18 @@ public sealed partial class SonarClient : ISonarClient, IDisposable
 
     private async Task<T> GetAsync<T>(string path, CancellationToken cancellationToken)
     {
-        using var response = await _httpClient.GetAsync(path, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        return await JsonSerializer.DeserializeAsync<T>(stream, _jsonOptions, cancellationToken).ConfigureAwait(false)
-            ?? throw new InvalidDataException($"Sonar returned an empty JSON response for {path}.");
+        try
+        {
+            using var response = await _httpClient.GetAsync(path, cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            return await JsonSerializer.DeserializeAsync<T>(stream, _jsonOptions, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidDataException($"Sonar returned an empty JSON response for {path}.");
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Sonar {path} 响应超时", ex);
+        }
     }
 
     private async Task<T> GetOptionalAsync<T>(string path, T fallback, CancellationToken cancellationToken)
@@ -244,7 +251,7 @@ public sealed partial class SonarClient : ISonarClient, IDisposable
             return await GetAsync<T>(path, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
-            ex is HttpRequestException or TaskCanceledException or JsonException or InvalidDataException)
+            ex is HttpRequestException or TimeoutException or TaskCanceledException or JsonException or InvalidDataException)
         {
             return fallback;
         }

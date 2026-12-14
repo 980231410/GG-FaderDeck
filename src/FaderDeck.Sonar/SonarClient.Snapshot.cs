@@ -20,12 +20,12 @@ public sealed partial class SonarClient
         bool includeRoutingData,
         bool includeEqPresets,
         CancellationToken cancellationToken = default,
-        DeviceTopology? topology = null)
+        bool activeModeOnly = false)
     {
         var devices = (await GetAsync<List<AudioDeviceDto>>("/audioDevices", cancellationToken)
             .ConfigureAwait(false)).Select(MapDevice).ToArray();
         var mode = await GetModeAsync(cancellationToken).ConfigureAwait(false);
-        if (!(topology?.IsReady(devices) ?? devices.Any(device => device.State == "active")))
+        if (!devices.Any(device => device.State == "active" && !string.IsNullOrWhiteSpace(device.Id)))
         {
             return new SonarSnapshot(mode, [], devices, [], [], [], [], DateTimeOffset.UtcNow,
                 WaitingForDevices: true);
@@ -35,27 +35,27 @@ public sealed partial class SonarClient
         SonarSnapshot PendingMixer() => new(mode, [], devices, [], [], [], [], DateTimeOffset.UtcNow, WaitingForMixer: true);
         VolumeSettingsDocument? classic = null;
         StreamerVolumeDocument? stream = null;
-        if (topology is not null)
+        if (activeModeOnly)
         {
             if (!devices.Any(d => d.IsVirtual && d.DataFlow == "render" && d.State == "active"))
                 return PendingMixer();
             if (mode == "classic")
             {
-                classic = await GetOptionalAsync<VolumeSettingsDocument?>("/volumeSettings/classic", null, cancellationToken).ConfigureAwait(false);
+                classic = await GetAsync<VolumeSettingsDocument>("/volumeSettings/classic", cancellationToken).ConfigureAwait(false);
                 if (classic?.Masters?.Classic?.ToDomain() is null ||
                     classic.Devices?.Values.Any(branch => branch.Classic?.ToDomain() is not null) != true)
                     return PendingMixer();
             }
             else if (mode == "stream")
             {
-                stream = await GetOptionalAsync<StreamerVolumeDocument?>("/volumeSettings/streamer", null, cancellationToken).ConfigureAwait(false);
+                stream = await GetAsync<StreamerVolumeDocument>("/volumeSettings/streamer", cancellationToken).ConfigureAwait(false);
                 if (stream is null || !StreamMixes.All(mix => TryGetMixState(stream.Masters?.Stream, mix, out _) &&
                     stream.Devices?.Values.Any(branch => TryGetMixState(branch.Stream, mix, out _)) == true))
                     return PendingMixer();
             }
             else return PendingMixer();
         }
-        var readClassic = topology is null || mode == "classic";
+        var readClassic = !activeModeOnly || mode == "classic";
         var volumesTask = classic is not null ? Task.FromResult(classic)
             : readClassic ? GetAsync<VolumeSettingsDocument>("/volumeSettings/classic", cancellationToken)
             : Task.FromResult(new VolumeSettingsDocument(null, null));

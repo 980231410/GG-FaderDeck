@@ -14,6 +14,9 @@
     <ProjectReference Include="..\FaderDeck.Application\FaderDeck.Application.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="FaderDeck.UiTests" />
+    <EmbeddedResource Include="../../LICENSE" LogicalName="LICENSE" />
+    <EmbeddedResource Include="../../docs/notice.md" LogicalName="notice.md" />
     <None Remove="Assets\faderdeck.ico" />
     <Resource Include="Assets\faderdeck.ico" />
   </ItemGroup>

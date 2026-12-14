@@ -3,6 +3,7 @@
     <TargetFramework>net8.0</TargetFramework>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="FaderDeck.Tests" />
     <ProjectReference Include="..\FaderDeck.Domain\FaderDeck.Domain.csproj" />
     <ProjectReference Include="..\FaderDeck.Sonar\FaderDeck.Sonar.csproj" />
   </ItemGroup>

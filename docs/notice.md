@@ -13,14 +13,22 @@ GG FaderDeck（以下简称 FaderDeck）是第三方独立开发的开源项目�
 
 ## 程序如何与 Sonar 通信
 
-FaderDeck 只做两件事：
+FaderDeck 通过以下方式连接 Sonar。
 
 1. 读取 `C:\ProgramData\SteelSeries\GG\coreProps.json` 中的明文端口字段，或在必要时扫描本机
    loopback 监听端口并用 `GET /mode` 探测，从而找到 Sonar 的本地服务地址；
-2. 对该 loopback 地址发送 HTTP 请求（读取音量、写入音量、切换模式等）。
+2. 对该 loopback 地址发送 HTTP 请求（读取音量、写入音量、切换模式等），通过本地 WebSocket 接收音量事件。
 
 客户端强制校验目标地址必须是 `http://` + 回环 IP，不连接任何外部主机。
-程序不写注册表、不创建虚拟声卡、不处理音频流、不修改 `hosts`。
+程序通过 Windows 音频端点接口读写设备音量，不创建虚拟声卡、不处理音频流、不修改 `hosts`。
+
+## 可选的 Windows 操作
+
+- 打开音频设置时，程序通过 Windows PowerShell 查询本机音频端点。免提检测仅按名称提示，不会修改设备服务。
+- 延迟启动 GG 时，FD 在当前用户的本地应用数据目录 GG FaderDeck\Logs 中保存启动诊断，包含时间、进程号、端点 ID 尾号、检测状态、耗时和 GG 启动结果。日志不记录实际音量或音频内容，不上传。安装版与便携版共用当前日志和一份轮换备份。
+- 登录启动使用当前用户注册表 HKCU\Software\Microsoft\Windows\CurrentVersion\Run 中的单个“GG FaderDeck - delayed GG”值。每个副本按程序路径在 HKCU\Software\GG FaderDeck\Outputs 下记住所选设备。程序提示可能的重复启动项，不修改 GG 的启动设置。
+- 安装程序按当前用户安装。只有缺少 .NET 8 桌面运行时 x64 且用户同意后，才从微软下载、校验并请求管理员权限安装该共享运行时。卸载 FD 不会移除共享运行时或 GG。
+- 手动选择修复并确认后，程序请求管理员授权，使用 Windows PowerShell 重启 Windows Audio 服务。这会中断系统音频。服务恢复后，程序会尝试启动 GG。
 
 ## 没有绕过任何保护措施
 

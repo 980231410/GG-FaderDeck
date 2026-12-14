@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -13,6 +14,44 @@ static class UiCheck
     [STAThread]
     static void Main()
     {
+        var temp = Directory.CreateTempSubdirectory("FD-Log-");
+        try
+        {
+            var log = new StartupLog(temp.FullName);
+            var current = Path.Combine(temp.FullName, "startup.log");
+            log.Write("检测 #1 Ready");
+            if (!File.ReadAllText(current).Contains("检测 #1 Ready")) throw new Exception("Missing startup log");
+            File.WriteAllText(current, new string('x', 512 * 1024));
+            log.Write("连续四次离线");
+            if (!File.Exists(Path.Combine(temp.FullName, "startup.previous.log")) ||
+                !File.ReadAllText(current).Contains("连续四次离线")) throw new Exception("Log rotation failed");
+            new StartupLog(current).Write("Cannot create a folder over a file");
+        }
+        finally { temp.Delete(recursive: true); }
+        Console.WriteLine("PASS local startup diagnostics, rotation and unwritable directory");
+        var dialog = new AudioOptions();
+        var login = (CheckBox)dialog.FindName("EnabledAtLogin");
+        var delay = (CheckBox)dialog.FindName("DelayGg");
+        var outputs = (ComboBox)dialog.FindName("Outputs");
+        login.IsChecked = true;
+        delay.IsChecked = false;
+        if (!delay.IsEnabled || outputs.IsEnabled) throw new Exception("FD-only should not need a device");
+        delay.IsChecked = true;
+        if (!outputs.IsEnabled) throw new Exception("Waiting requires a device picker");
+        login.IsChecked = false;
+        if (delay.IsChecked != false || delay.IsEnabled || outputs.IsEnabled)
+            throw new Exception("Delayed launch survived disabled FD login");
+        dialog.Close();
+        Console.WriteLine("PASS WPF login dependencies without registry writes");
+        var pipe = $"FaderDeck.Test.{Guid.NewGuid():N}";
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var relay = StartupRelay.ListenAsync(pipe, id => received.TrySetResult(id), stop.Token);
+        if (!StartupRelay.Send(pipe, "{output}") || received.Task.WaitAsync(stop.Token).GetAwaiter().GetResult() != "{output}")
+            throw new Exception("The first instance missed the delayed request");
+        stop.Cancel();
+        relay.GetAwaiter().GetResult();
+        Console.WriteLine("PASS ordinary instance receives delayed endpoint over a current-user pipe");
         var window = new MainWindow();
         var eqPicker = new DevicePicker { Style = (Style)window.FindResource("EqComboBoxStyle") };
         var host = new Window { Content = eqPicker, Width = 450, Height = 100, ShowInTaskbar = false,

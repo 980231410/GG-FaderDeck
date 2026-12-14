@@ -3,151 +3,33 @@ using FaderDeck.Domain;
 
 namespace FaderDeck.Sonar;
 
+public enum OutputReadiness { Offline, Pending, Ready }
+
 public sealed class WindowsAudioEndpointVolume
 {
-    private readonly object _sync = new();
-    private IReadOnlyDictionary<string, string> _channelEndpoints = new Dictionary<string, string>();
-
-    public void UpdateDevices(IReadOnlyList<AudioDevice> devices)
-    {
-        var endpoints = new Dictionary<string, string>();
-        foreach (var channel in new[] { "game", "chatRender", "media", "aux", "chatCapture" })
-        {
-            var id = FindEndpointId(channel, devices);
-            if (id is not null)
-            {
-                endpoints[channel] = id;
-            }
-        }
-
-        lock (_sync)
-        {
-            _channelEndpoints = endpoints;
-        }
-    }
-
-    public bool TrySetVolume(string channel, float volume, out VolumeState state)
-    {
-        if (volume is < 0 or > 1 || float.IsNaN(volume))
-        {
-            throw new ArgumentOutOfRangeException(nameof(volume));
-        }
-
-        if (!TryGetEndpoint(channel, out var endpointId))
-        {
-            state = default!;
-            return false;
-        }
-
-        state = UseEndpoint(endpointId, endpoint =>
-        {
-            Marshal.ThrowExceptionForHR(endpoint.SetMasterVolumeLevelScalar(volume, Guid.Empty));
-            Marshal.ThrowExceptionForHR(endpoint.GetMasterVolumeLevelScalar(out var confirmed));
-            Marshal.ThrowExceptionForHR(endpoint.GetMute(out var muted));
-            return new VolumeState(confirmed, muted);
-        });
-        return true;
-    }
-
-    public bool TrySetMuted(string channel, bool muted, out VolumeState state)
-    {
-        if (!TryGetEndpoint(channel, out var endpointId))
-        {
-            state = default!;
-            return false;
-        }
-
-        state = UseEndpoint(endpointId, endpoint =>
-        {
-            Marshal.ThrowExceptionForHR(endpoint.SetMute(muted, Guid.Empty));
-            Marshal.ThrowExceptionForHR(endpoint.GetMasterVolumeLevelScalar(out var volume));
-            Marshal.ThrowExceptionForHR(endpoint.GetMute(out var confirmed));
-            return new VolumeState(volume, confirmed);
-        });
-        return true;
-    }
-
-    internal static string? FindEndpointId(string channel, IReadOnlyList<AudioDevice> devices)
-    {
-        var dataFlow = channel == "chatCapture" ? "capture" : "render";
-        return devices.FirstOrDefault(device =>
-            device.IsVirtual &&
-            device.State == "active" &&
-            device.Role == channel &&
-            device.DataFlow == dataFlow)?.Id;
-    }
-
     /// <summary>
     /// Reads the Windows volume of one endpoint by device id. The streamer main-control rows edit
     /// the device's own endpoint volume, which is the percentage SteelSeries GG shows next to
     /// 个人合成器 / 流式处理合成器 / 麦克风输入.
     /// </summary>
-    public bool TryGetDeviceVolume(string deviceId, out VolumeState state)
-    {
-        if (string.IsNullOrWhiteSpace(deviceId))
-        {
-            state = default!;
-            return false;
-        }
+    public bool TryGetDeviceVolume(string deviceId, out VolumeState state) =>
+        ProbeDeviceVolume(deviceId, out state) == OutputReadiness.Ready;
 
-        try
-        {
-            state = UseEndpoint(deviceId, endpoint =>
-            {
-                Marshal.ThrowExceptionForHR(endpoint.GetMasterVolumeLevelScalar(out var volume));
-                Marshal.ThrowExceptionForHR(endpoint.GetMute(out var muted));
-                return new VolumeState(volume, muted);
-            });
-            return true;
-        }
-        catch (Exception exception) when (exception is COMException or InvalidCastException or ArgumentException)
-        {
-            state = default!;
-            return false;
-        }
-    }
+    public OutputReadiness ProbeDeviceVolume(string deviceId, out VolumeState state) =>
+        AccessEndpoint(deviceId, null, out state);
 
     public bool TrySetDeviceVolume(string deviceId, float volume, out VolumeState state)
     {
         if (volume is < 0 or > 1 || float.IsNaN(volume))
-        {
             throw new ArgumentOutOfRangeException(nameof(volume));
-        }
 
-        if (string.IsNullOrWhiteSpace(deviceId))
-        {
-            state = default!;
-            return false;
-        }
-
-        try
-        {
-            state = UseEndpoint(deviceId, endpoint =>
-            {
-                Marshal.ThrowExceptionForHR(endpoint.SetMasterVolumeLevelScalar(volume, Guid.Empty));
-                Marshal.ThrowExceptionForHR(endpoint.GetMasterVolumeLevelScalar(out var confirmed));
-                Marshal.ThrowExceptionForHR(endpoint.GetMute(out var muted));
-                return new VolumeState(confirmed, muted);
-            });
-            return true;
-        }
-        catch (Exception exception) when (exception is COMException or InvalidCastException or ArgumentException)
-        {
-            state = default!;
-            return false;
-        }
+        return AccessEndpoint(deviceId, volume, out state) == OutputReadiness.Ready;
     }
 
-    private bool TryGetEndpoint(string channel, out string endpointId)
+    private static OutputReadiness AccessEndpoint(string endpointId, float? requestedVolume, out VolumeState state)
     {
-        lock (_sync)
-        {
-            return _channelEndpoints.TryGetValue(channel, out endpointId!);
-        }
-    }
-
-    private static T UseEndpoint<T>(string endpointId, Func<IAudioEndpointVolume, T> action)
-    {
+        state = default!;
+        if (string.IsNullOrWhiteSpace(endpointId)) return OutputReadiness.Offline;
         if (!OperatingSystem.IsWindows())
         {
             throw new PlatformNotSupportedException("Windows audio endpoints are only available on Windows.");
@@ -159,10 +41,27 @@ public sealed class WindowsAudioEndpointVolume
         try
         {
             enumerator = (IMMDeviceEnumerator)(object)new MMDeviceEnumerator();
-            Marshal.ThrowExceptionForHR(enumerator.GetDevice(endpointId, out device));
+            // Only a missing or inactive endpoint is evidence of an offline headset.
+            const int notFound = unchecked((int)0x80070490);
+            const int active = 1;
+            var result = enumerator.GetDevice(endpointId, out device);
+            if (result == notFound) return OutputReadiness.Offline;
+            Marshal.ThrowExceptionForHR(result);
+            Marshal.ThrowExceptionForHR(device.GetState(out var deviceState));
+            if (deviceState != active) return OutputReadiness.Offline;
             var interfaceId = typeof(IAudioEndpointVolume).GUID;
             Marshal.ThrowExceptionForHR(device.Activate(ref interfaceId, ClsCtxAll, IntPtr.Zero, out instance));
-            return action((IAudioEndpointVolume)instance);
+            var endpoint = (IAudioEndpointVolume)instance;
+            if (requestedVolume is float value)
+                Marshal.ThrowExceptionForHR(endpoint.SetMasterVolumeLevelScalar(value, Guid.Empty));
+            Marshal.ThrowExceptionForHR(endpoint.GetMasterVolumeLevelScalar(out var volume));
+            Marshal.ThrowExceptionForHR(endpoint.GetMute(out var muted));
+            state = new VolumeState(volume, muted);
+            return OutputReadiness.Ready;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or ArgumentException or IOException)
+        {
+            return OutputReadiness.Pending;
         }
         finally
         {
@@ -215,6 +114,10 @@ public sealed class WindowsAudioEndpointVolume
             int classContext,
             IntPtr activationParameters,
             [MarshalAs(UnmanagedType.IUnknown)] out object instance);
+
+        [PreserveSig] int OpenPropertyStore(int access, out IntPtr properties);
+        [PreserveSig] int GetId(out IntPtr id);
+        [PreserveSig] int GetState(out int state);
     }
 
     [ComImport]

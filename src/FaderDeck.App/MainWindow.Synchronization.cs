@@ -19,13 +19,15 @@ namespace FaderDeck.App;
 public partial class MainWindow
 {
     private CancellationTokenSource? _refreshCancellation;
+    private const string RecoveryHint = "连续超时。若系统也无法播放，右键托盘 → 修复音频服务";
+    private int _timeouts;
 
     public async void LoadSonarStateAsync(
         bool showConnecting = true,
         bool includeRoutingData = false,
         bool includeEqPresets = false)
     {
-        if (AllowClose || _isLoading || _isWriting || _switchingMode || IsEditingLevels)
+        if (AllowClose || _repairing || _isLoading || _isWriting || _switchingMode || IsEditingLevels)
         {
             return;
         }
@@ -51,10 +53,12 @@ public partial class MainWindow
                 _sonarClient = new SonarClient(endpoint.BaseAddress);
             }
             var snapshot = await _sonarClient.GetSnapshotAsync(includeRoutingData, includeEqPresets,
-                budget.Token, _topology);
+                budget.Token, activeModeOnly: true);
             if (AllowClose || revision != _modeRevision || levelRevision != _levelRevision || IsEditingLevels)
                 return;
             _failedRefreshes = 0;
+            _timeouts = 0;
+            if (ActionStatusText.Text == RecoveryHint) ActionStatusText.Text = string.Empty;
             _deviceCatalog = snapshot.Devices;
             MainTabs.IsEnabled = !snapshot.WaitingForDevices && !snapshot.WaitingForMixer &&
                 (snapshot.Mode != StreamMode || snapshot.Streamer is not null);
@@ -67,8 +71,8 @@ public partial class MainWindow
                     lane.Bind(null);
                 _currentMode = snapshot.Mode;
                 ApplyModeLayout();
-                StatusText.Text = snapshot.WaitingForDevices ? "正在等待音频设备稳定，将自动重试"
-                    : "等待 Sonar 混音通道就绪";
+                StatusText.Text = snapshot.WaitingForDevices ? "Sonar 未报告活动设备，正在重试"
+                    : "Sonar 虚拟通道或混音数据尚未就绪";
                 StatusDot.Fill = System.Windows.Media.Brushes.Goldenrod;
                 return;
             }
@@ -89,24 +93,31 @@ public partial class MainWindow
             if (AllowClose || revision != _modeRevision || levelRevision != _levelRevision)
                 return;
             ClassicModeButton.IsEnabled = StreamModeButton.IsEnabled = MainTabs.IsEnabled = false;
-            _topology = new DeviceTopology();
             _syncTimer.Interval = TimeSpan.FromSeconds(5);
             if (++_failedRefreshes >= 2)
             {
+                _failedRefreshes = 0;
                 _sonarClient?.Dispose();
                 _sonarClient = null;
             }
             _deviceCatalog = [];
             foreach (var lane in _deviceVolumeLanes.Values)
                 lane.Bind(null);
-            StatusText.Text = $"Sonar 不可用：{exception.Message}";
+            StatusText.Text = exception switch
+            {
+                TimeoutException => exception.Message,
+                OperationCanceledException => "Sonar 整体刷新超时",
+                _ => $"Sonar 不可用：{exception.Message}"
+            };
+            _timeouts = exception is TimeoutException or OperationCanceledException ? _timeouts + 1 : 0;
+            if (_timeouts >= 2) ActionStatusText.Text = RecoveryHint;
             StatusDot.Fill = new SolidColorBrush(MediaColor.FromRgb(255, 83, 89));
         }
         finally
         {
             _refreshCancellation = null;
             _isLoading = false;
-            if (revision != _modeRevision && !_switchingMode)
+            if (revision != _modeRevision && !_switchingMode && !_repairing)
                 LoadSonarStateAsync(showConnecting: false, includeRoutingData: MainTabs.SelectedIndex == 1);
         }
     }

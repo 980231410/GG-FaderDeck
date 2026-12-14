@@ -1,0 +1,36 @@
+<Window x:Class="FaderDeck.App.AudioOptions"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="GG FaderDeck · 音频设置" Width="460" SizeToContent="Height"
+        ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
+        Background="#171F24" Foreground="#DFE6F2" FontSize="14">
+    <Window.Resources>
+        <ResourceDictionary Source="PanelStyles.xaml" />
+    </Window.Resources>
+    <StackPanel Margin="22">
+        <TextBlock Text="登录启动" FontSize="18" FontWeight="SemiBold"/>
+        <CheckBox x:Name="EnabledAtLogin" Foreground="#DFE6F2" Margin="0,14,0,8"
+                  Content="登录 Windows 时启动 FD" Unchecked="DisableDelay"/>
+        <CheckBox x:Name="DelayGg" Foreground="#DFE6F2" Content="由 FD 延迟启动 SteelSeries GG"
+                  IsEnabled="{Binding IsChecked, ElementName=EnabledAtLogin}" />
+        <TextBlock TextWrapping="Wrap" Margin="0,10,0,4" Foreground="#BBC6D6"
+                   Text="关闭 FD 登录启动会同时关闭延迟启动，并保留设备选择。仅启动 FD 无需连接耳机。"/>
+        <TextBlock TextWrapping="Wrap" Foreground="#EAC38B" x:Name="StartupWarning"/>
+        <TextBlock TextWrapping="Wrap" Foreground="#BBC6D6" Margin="0,6,0,0"
+                   Text="请先关闭 GG 自带的开机启动。连续两次读到音量后再等 15 秒启动 GG，断开或读取失败会重新计时。持续未连接约 8 秒也会启动。总等待上限 45 秒，超时可从托盘手动启动。"/>
+        <ComboBox x:Name="Outputs" Height="32" Margin="0,10,0,6" DisplayMemberPath="Name" Style="{StaticResource DeviceComboBoxStyle}"
+                  IsEnabled="{Binding IsChecked, ElementName=DelayGg}" />
+        <TextBlock x:Name="ScanStatus" TextWrapping="Wrap" Foreground="#A0B4CC" />
+        <Separator Margin="0,16"/>
+        <TextBlock Text="蓝牙免提检测" FontWeight="SemiBold"/>
+        <TextBlock x:Name="HandsFree" TextWrapping="Wrap" Margin="0,8,0,0" Foreground="#BBC6D6"/>
+        <DockPanel Margin="0,20,0,0">
+            <Button Content="重新检测" Click="Scan" x:Name="RefreshButton" Width="88" Height="30"/>
+            <Button Content="启动日志" Click="ShowStartupLog" Width="88" Margin="8,0,0,0" Height="30"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="取消" Width="72" IsCancel="True" Margin="0,0,8,0"/>
+                <Button Content="保存" Width="72" IsDefault="True" Click="Save"/>
+            </StackPanel>
+        </DockPanel>
+    </StackPanel>
+</Window>

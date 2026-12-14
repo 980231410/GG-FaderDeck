@@ -11,13 +11,25 @@ public partial class App : System.Windows.Application
     private Icon? _applicationIcon;
     private MainWindow? _mainWindow;
     private Mutex? _singleInstanceMutex;
+    private readonly CancellationTokenSource _relay = new();
+    private bool _acceptedDelay;
     private TrayWheelWatcher? _wheelWatcher;
     private DateTime _hoverUntil = DateTime.MinValue;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        if (e.Args is ["--verify-package"])
+        {
+            _ = new MainWindow();
+            using var icon = TrayIconFactory.Create();
+            Shutdown(0);
+            return;
+        }
         var isSmokeTest = e.Args.Contains("--smoke-test", StringComparer.OrdinalIgnoreCase);
+        var pipe = $"FaderDeck.Login.{System.Diagnostics.Process.GetCurrentProcess().SessionId}";
+        var delayed = e.Args is [FaderDeck.Application.LoginCommand.Flag, var id] &&
+            FaderDeck.Application.LoginCommand.ValidId(id) ? id : null;
         var mutexName = isSmokeTest
             ? $"Local\\FaderDeck.SmokeTest.{Environment.ProcessId}"
             : "Local\\FaderDeck.SingleInstance";
@@ -26,10 +38,14 @@ public partial class App : System.Windows.Application
         {
             _singleInstanceMutex.Dispose();
             _singleInstanceMutex = null;
+            if (delayed != null && !StartupRelay.Send(pipe, delayed))
+                System.Windows.MessageBox.Show("无法通知正在运行的 FD。请从托盘手动打开 GG。", "GG FaderDeck");
             Shutdown();
             return;
         }
 
+        if (!isSmokeTest)
+            _ = StartupRelay.ListenAsync(pipe, output => Dispatcher.BeginInvoke(() => AcceptDelay(output)), _relay.Token);
         _mainWindow = new MainWindow();
         _mainWindow.HideOnDeactivate = !isSmokeTest;
         MainWindow = _mainWindow;
@@ -47,7 +63,9 @@ public partial class App : System.Windows.Application
         };
         menu.Opened += (_, _) => TrayMenuRenderer.ApplyRoundedRegion(menu);
         menu.SizeChanged += (_, _) => TrayMenuRenderer.ApplyRoundedRegion(menu);
-        menu.Items.Add("打开 SteelSeries GG", null, (_, _) => OpenSteelSeriesGg());
+        menu.Items.Add("打开 SteelSeries GG", null, (_, _) => LaunchGg());
+        menu.Items.Add("登录启动与蓝牙检测…", null, (_, _) => ShowAudioOptions());
+        menu.Items.Add("修复音频服务…", null, (_, _) => RepairAudioAsync());
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => ExitApplication());
         foreach (Forms.ToolStripItem item in menu.Items)
@@ -79,6 +97,8 @@ public partial class App : System.Windows.Application
             delta => Dispatcher.BeginInvoke(() => OnTrayWheel(delta)));
 
 
+        if (delayed != null) AcceptDelay(delayed);
+
         if (isSmokeTest)
         {
             ShowPanel();
@@ -92,8 +112,18 @@ public partial class App : System.Windows.Application
         }
     }
 
+    private void AcceptDelay(string id)
+    {
+        if (_acceptedDelay || _repairInProgress || _mainWindow is not { AllowClose: false }) return;
+        _acceptedDelay = true;
+        StartGgWhenReadyAsync(id);
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
+        _relay.Cancel();
+        _relay.Dispose();
+        CancelStartupWait("退出 FD");
         if (_trayIcon is not null)
         {
             _trayIcon.Visible = false;
@@ -162,45 +192,29 @@ public partial class App : System.Windows.Application
         }
     }
 
-    /// <summary>
-    /// 把 GG 界面叫出来。GG 常驻在托盘时，直接启动 SteelSeriesGG.exe 只会让新实例秒退（单实例），
-    /// 界面上什么都不会发生；真正会把主窗口叫出来的是托盘宿主 SteelSeriesGGEZ.exe。
-    /// </summary>
-    private static void OpenSteelSeriesGg()
+    private static bool OpenSteelSeriesGg(StartupLog? log = null)
     {
-        var directories = new[]
-        {
-            @"C:\Program Files\SteelSeries\GG",
-            @"C:\Program Files (x86)\SteelSeries\GG",
-        };
+        var programFolders = new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 };
+        var directories = programFolders.Select(folder => Environment.GetFolderPath(folder))
+            .Where(System.IO.Path.IsPathFullyQualified)
+            .Select(root => System.IO.Path.Combine(root, "SteelSeries", "GG"));
 
-        var launchers = new[] { "SteelSeriesGGEZ.exe", "SteelSeriesGG.exe" };
-
-        foreach (var directory in directories)
+        foreach (var launcher in FaderDeck.Application.AudioStartup.GetGgLaunchers(directories))
         {
-            foreach (var launcher in launchers)
+            try
             {
-                var path = System.IO.Path.Combine(directory, launcher);
-                if (!System.IO.File.Exists(path))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path)
-                    {
-                        UseShellExecute = true,
-                        WorkingDirectory = directory,
-                    });
-                    return;
-                }
-                catch
-                {
-                    // 打不开就换下一个候选；菜单项不应该把程序带崩。
-                }
+                log?.Write($"调用 {launcher.FileName}");
+                using var process = System.Diagnostics.Process.Start(launcher);
+                log?.Write(process == null ? "启动请求已提交，未返回进程信息" : $"已启动 SteelSeriesGGEZ.exe，PID {process.Id}");
+                return true;
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or System.IO.IOException)
+            {
+                log?.Write($"调用失败 {ex.GetType().Name} 0x{ex.HResult:X8}");
+                // If the installation is incomplete, try the other Program Files directory.
             }
         }
+        return false;
     }
 
     private void TogglePanel()
